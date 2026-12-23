@@ -1,0 +1,12 @@
+# 便携工具链与本地缓存（体积大，不入库）
+归档/
+.gopath/
+.gocache/
+RiseOfEros_Server/bin/
+RiseOfEros_Server/dist/
+*.exe
+*.log
+
+# 客户端原版文件（非本仓库源码，体积大，本地存放）
+RiseOfEros_client/
+*.zip

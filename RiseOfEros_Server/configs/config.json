@@ -1,0 +1,7 @@
+{
+  "data_dir": "../data",
+  "http": { "addr": "127.0.0.1:8080" },
+  "game": { "addr": "127.0.0.1:7777" },
+  "log_level": "debug",
+  "probe_hex_limit": 256
+}
