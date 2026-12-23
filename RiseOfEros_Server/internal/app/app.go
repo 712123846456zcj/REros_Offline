@@ -3,15 +3,18 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"github.com/eros-offline/riseofeseros/internal/config"
+	"github.com/eros-offline/riseofeseros/internal/offline"
 )
 
 // App 持有运行期的共享依赖。
@@ -27,7 +30,7 @@ func New(cfg config.Config, log *slog.Logger) *App {
 
 // Run 启动 HTTP 管理面与游戏协议探针，直到 ctx 取消。
 func (a *App) Run(ctx context.Context) error {
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 
 	httpLn, err := net.Listen("tcp", a.cfg.HTTP.Addr)
 	if err != nil {
@@ -53,6 +56,29 @@ func (a *App) Run(ctx context.Context) error {
 		}
 	}()
 
+	// 离线回放面（HTTPS + 自签证书）。replay 数据缺失时只记日志继续跑其它面。
+	var apiSrv *http.Server
+	if a.cfg.API.Addr != "" {
+		off, oerr := offline.New(a.cfg.DataDir, a.log)
+		if oerr != nil {
+			a.log.Warn("offline api disabled", "err", oerr)
+		} else if tlsCfg, terr := offline.LoadOrCreateTLS(filepath.Join(a.cfg.DataDir, "certs")); terr != nil {
+			a.log.Warn("offline api disabled: tls", "err", terr)
+		} else if apiLn, lerr := net.Listen("tcp", a.cfg.API.Addr); lerr != nil {
+			_ = httpLn.Close()
+			_ = gameLn.Close()
+			return lerr
+		} else {
+			apiSrv = &http.Server{Handler: off.Handler(), TLSConfig: tlsCfg}
+			go func() {
+				a.log.Info("offline api listening", "addr", apiLn.Addr().String())
+				if err := apiSrv.Serve(tls.NewListener(apiLn, tlsCfg)); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					errCh <- err
+				}
+			}()
+		}
+	}
+
 	go func() {
 		a.log.Info("game probe listening", "addr", gameLn.Addr().String())
 		for {
@@ -73,6 +99,9 @@ func (a *App) Run(ctx context.Context) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+		if apiSrv != nil {
+			_ = apiSrv.Shutdown(shutdownCtx)
+		}
 		_ = gameLn.Close()
 		return nil
 	case err := <-errCh:

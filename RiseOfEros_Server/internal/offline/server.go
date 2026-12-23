@@ -1,0 +1,271 @@
+package offline
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/eros-offline/riseofeseros/internal/pbwire"
+)
+
+// UID 是离线模式下固定的玩家 UID（源自抓包 yaha_full seq25 的 jwt.aud）。
+const UID = "SKFY2PTDUQOJ6FZPGICG7DZGZU"
+
+// Server 是离线回放面：把抓包得到的原版响应按路径重放，并持久化玩家存档。
+type Server struct {
+	log      *slog.Logger
+	stateDir string
+
+	mu           sync.Mutex
+	storageState []byte // 最近一次 PUT /player/storage 的请求体
+
+	loginBody        []byte // 已把 #1 字段替换为本地签发 jwt 的 /login 响应
+	battleStatusBody []byte // GET /battle_status 响应（空 protobuf）
+	stageBody        []byte // POST /stage 响应（关卡令牌）
+	stageUpdateBody  []byte // PATCH /stage/{id} 响应（战斗数据，2.3 MB）
+	partialBody      []byte // GET /player/partial 响应（按 proj 的投影数据）
+	storageBody      []byte
+	timeBody         []byte
+	infoJSON         []byte
+	globalJSON       []byte
+	sdkLoginJSON     []byte
+	sdkPlayerJSON    []byte
+	productsJSON     []byte
+}
+
+// New 从 dataDir/replay 载入回放数据。
+func New(dataDir string, log *slog.Logger) (*Server, error) {
+	s := &Server{log: log, stateDir: filepath.Join(dataDir, "state")}
+	replay := filepath.Join(dataDir, "replay")
+	read := func(name string) []byte {
+		b, err := os.ReadFile(filepath.Join(replay, name))
+		if err != nil {
+			return nil
+		}
+		return b
+	}
+	s.loginBody = read("login.proto")
+	s.battleStatusBody = read("battle_status.proto")
+	s.stageBody = read("stage_start.proto")
+	s.stageUpdateBody = read("stage_avg01a.proto")
+	s.partialBody = read("player_partial.proto")
+	s.storageBody = read("storage.proto")
+	s.timeBody = read("time.proto")
+	s.infoJSON = read("info.json")
+	s.globalJSON = read("global_storage.json")
+	s.sdkLoginJSON = read("sdk_login.json")
+	s.sdkPlayerJSON = read("sdk_player.json")
+	s.productsJSON = read("products.json")
+	if len(s.loginBody) == 0 {
+		return nil, fmt.Errorf("replay data missing: %s", filepath.Join(replay, "login.proto"))
+	}
+	if b, err := os.ReadFile(filepath.Join(s.stateDir, "storage.proto")); err == nil && len(b) > 0 {
+		s.storageState = b
+	}
+	if err := s.initToken(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// initToken 用抓到的 SDK access_token 现签一个外层 HS256 jwt，并写进 /login 响应的 #1 字段。
+func (s *Server) initToken() error {
+	var sl struct {
+		AccessToken string `json:"access_token"`
+	}
+	if len(s.sdkLoginJSON) > 0 {
+		_ = json.Unmarshal(s.sdkLoginJSON, &sl)
+	}
+	jti := make([]byte, 64)
+	if _, err := rand.Read(jti); err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"aud": UID,
+		"jti": base64.StdEncoding.EncodeToString(jti),
+		"xpt": sl.AccessToken,
+	})
+	unsigned := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) +
+		"." + base64.RawURLEncoding.EncodeToString(payload)
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(unsigned))
+	token := unsigned + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+
+	if nb, ok := pbwire.ReplaceBytes(s.loginBody, 1, []byte("jwt:"+token)); ok {
+		s.loginBody = nb
+	} else {
+		s.log.Warn("login.proto 未找到 #1 字段，沿用原始 token")
+	}
+	s.log.Info("offline token issued", "uid", UID, "has_sdk_token", sl.AccessToken != "")
+	return nil
+}
+
+// Handler 返回离线回放面的路由。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(w, s.loginBody)
+	})
+	mux.HandleFunc("/player/storage", s.handleStorage)
+	mux.HandleFunc("/time", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(w, s.timeBody)
+	})
+	mux.HandleFunc("/info", func(w http.ResponseWriter, r *http.Request) {
+		// 把 time 字段换成当前时间。
+		var m map[string]any
+		if json.Unmarshal(s.infoJSON, &m) == nil {
+			m["time"] = time.Now().Unix()
+			if b, err := json.Marshal(m); err == nil {
+				writeJSON(w, b)
+				return
+			}
+		}
+		writeJSON(w, s.infoJSON)
+	})
+	mux.HandleFunc("/global_storage", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, s.globalJSON)
+	})
+	mux.HandleFunc("/account/v2/erolabs/login", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, s.sdkLoginJSON)
+	})
+	mux.HandleFunc("/player", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, s.sdkPlayerJSON)
+	})
+	mux.HandleFunc("/purchase/v3/products_by_language", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, s.productsJSON)
+	})
+	// 新手教程关卡链（E19）。
+	mux.HandleFunc("/battle_status", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(w, s.battleStatusBody)
+	})
+	mux.HandleFunc("/stage", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(w, s.stageBody)
+	})
+	mux.HandleFunc("/stage/", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(w, s.stageUpdateBody)
+	})
+	// 大厅进入章节时的投影数据（E20）。
+	mux.HandleFunc("/player/partial", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(w, s.partialBody)
+	})
+	// 门户（Erolabs 登录页）最小占位。
+	mux.HandleFunc("/api/v2/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"message":"ok"}`))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		if r.Method == http.MethodGet || r.Method == http.MethodPut || r.Method == http.MethodPost || r.Method == http.MethodDelete {
+			s.log.Info("offline api", "method", r.Method, "host", r.Host, "path", r.URL.Path,
+				"query", r.URL.RawQuery, "len", r.ContentLength, "ua", r.Header.Get("User-Agent"),
+				"hdrs", headerSummary(r.Header))
+		}
+		mux.ServeHTTP(w, r)
+		_ = start
+	})
+}
+
+func (s *Server) handleStorage(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.mu.Lock()
+		body := s.storageState
+		if body == nil {
+			body = s.storageBody
+		}
+		s.mu.Unlock()
+		writeProto(w, body)
+	case http.MethodPut, http.MethodPost:
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(raw) > 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+			if gz, err := gzip.NewReader(bytes.NewReader(raw)); err == nil {
+				if dec, err := io.ReadAll(gz); err == nil {
+					raw = dec
+				}
+				_ = gz.Close()
+			}
+		}
+		s.mu.Lock()
+		s.storageState = raw
+		s.mu.Unlock()
+		s.saveState(raw)
+		writeProto(w, nil)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+// saveState 把最新存档写到 data/state/storage.proto。
+func (s *Server) saveState(b []byte) {
+	if err := os.MkdirAll(s.stateDir, 0o755); err != nil {
+		s.log.Warn("save state mkdir failed", "err", err)
+		return
+	}
+	if err := os.WriteFile(filepath.Join(s.stateDir, "storage.proto"), b, 0o644); err != nil {
+		s.log.Warn("save state failed", "err", err)
+	}
+}
+
+func writeProto(w http.ResponseWriter, b []byte) {
+	w.Header().Set("Content-Type", "application/x-protobuf")
+	w.WriteHeader(http.StatusOK)
+	if len(b) > 0 {
+		_, _ = w.Write(b)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, b []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if len(b) > 0 {
+		_, _ = w.Write(b)
+	}
+}
+
+// headerSummary 把请求头压成一行，便于排查客户端发送的协议头。
+func headerSummary(h http.Header) string {
+	var b strings.Builder
+	for k, vs := range h {
+		if len(vs) == 0 {
+			continue
+		}
+		v := vs[0]
+		if len(v) > 160 {
+			v = v[:160] + "…"
+		}
+		fmt.Fprintf(&b, "%s=%s; ", k, v)
+	}
+	return b.String()
+}
+
+// HostOf 返回请求 Host 去掉端口后的主机名（小写）。
+func HostOf(host string) string {
+	if i := strings.LastIndex(host, ":"); i > 0 {
+		host = host[:i]
+	}
+	return strings.ToLower(host)
+}

@@ -20,6 +20,8 @@ type Config struct {
 	HTTP Server `json:"http"`
 	// Game 是游戏协议用的 TCP 面（协议未确定前为裸读探针）。
 	Game Server `json:"game"`
+	// API 是离线回放面（HTTPS，自签证书），空地址表示不启用。
+	API Server `json:"api"`
 	// LogLevel 支持 debug / info / warn / error。
 	LogLevel string `json:"log_level"`
 	// ProbeHexLimit 是裸读探针单条日志最多打印的字节数。
@@ -32,6 +34,7 @@ func Default() Config {
 		DataDir:       "data",
 		HTTP:          Server{Addr: "127.0.0.1:8080"},
 		Game:          Server{Addr: "127.0.0.1:7777"},
+		API:           Server{Addr: "127.0.0.1:8443"},
 		LogLevel:      "info",
 		ProbeHexLimit: 256,
 	}
