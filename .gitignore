@@ -10,3 +10,8 @@ RiseOfEros_Server/dist/
 # 客户端原版文件（非本仓库源码，体积大，本地存放）
 RiseOfEros_client/
 *.zip
+
+# 内部资料与本地工具（暂不入库，仅本地保留）
+docs/
+tools/
+AGENTS.md

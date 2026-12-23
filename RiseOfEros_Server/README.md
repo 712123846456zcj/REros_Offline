@@ -1,24 +1,63 @@
 # RiseOfEros_Server
 
-Rise of Eros 社区离线服务端（Go）。纯标准库起步、禁 CGO、便携运行。
+Rise of Eros 社区离线服务端（纯 Go，标准库，无 CGO，单文件可移植运行）。
 
 ## 构建
 
+```bash
+go build -trimpath -ldflags "-s -w -X main.version=0.1.0-dev" -o bin/riseofeseros ./cmd/riseofeseros
+```
+
+或在仓库根目录：
+
 ```powershell
-cd E:\REros-Offline
-. .\tools\env.ps1
-cd RiseOfEros_Server
-go build -o bin\riseofeseros.exe .\cmd\riseofeseros
+powershell -NoProfile -File .\RiseOfEros_Server\scripts\build.ps1
 ```
 
 ## 运行
 
-```powershell
-.\bin\riseofeseros.exe -config configs\config.json
+```bash
+./bin/riseofeseros -config configs/config.json
 ```
 
-- HTTP 管理面 `http://127.0.0.1:8080/healthz`
-- 游戏协议探针 `127.0.0.1:7777`（当前为裸读探针：接收首包并按 hex 打日志）
+| 参数 | 说明 |
+|------|------|
+| `-config <路径>` | 配置文件（默认 `configs/config.json`；文件不存在则用内置默认值） |
+| `-version` | 打印版本号后退出 |
+
+启动后：
+
+- HTTP 管理面 `http://127.0.0.1:8080/healthz` → `{"status":"ok"}`
+- 游戏协议面 `127.0.0.1:7777`（当前为裸读探针：记录客户端首包 hex 到日志）
+
+## 配置 `configs/config.json`
+
+```json
+{
+  "data_dir": "../data",
+  "http": { "addr": "127.0.0.1:8080" },
+  "game": { "addr": "127.0.0.1:7777" },
+  "log_level": "debug",
+  "probe_hex_limit": 256
+}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `data_dir` | 存档/静态表根目录，相对路径以配置文件所在目录为基准 |
+| `http.addr` | 管理面监听地址 |
+| `game.addr` | 游戏协议监听地址 |
+| `log_level` | `debug` / `info` / `warn` / `error` |
+| `probe_hex_limit` | 探针日志最多打印的字节数 |
+
+## 发行版打包
+
+```powershell
+powershell -NoProfile -File .\scripts\release.ps1 -Version 0.1.0
+```
+
+产物：`dist\riseofeseros_<版本>_windows_amd64.zip`、`dist\riseofeseros_<版本>_linux_amd64.zip`
+（压缩包内含：主程序 + `config.json` + `README.md`）。
 
 ## 目录
 
@@ -26,13 +65,9 @@ go build -o bin\riseofeseros.exe .\cmd\riseofeseros
 cmd/riseofeseros/      入口（-config / -version）
 internal/config/       配置加载（JSON）
 internal/app/          HTTP + TCP 探针装配
-internal/protocol/     协议层（待实装；先改 docs/05-协议规格.md）
+internal/protocol/     协议层（待实装）
 internal/game/         玩法逻辑（待实装）
 configs/config.json    默认配置
 scripts/build.ps1      构建脚本
+scripts/release.ps1    发行版打包脚本
 ```
-
-## 纪律
-
-- 协议相关改动先在 `docs/05-协议规格.md` 落规格（含证据），再改代码。
-- 功能完成度看 `docs/06-功能清单与进度.md` 的三轴状态。
