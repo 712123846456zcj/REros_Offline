@@ -1,12 +1,11 @@
-﻿# 发行版构建脚本：交叉编译多平台二进制并打包到 dist\
+﻿# 发行版构建脚本：编译 Windows/amd64 二进制并打包到 dist\
 # 用法：powershell -NoProfile -File .\scripts\release.ps1 -Version 0.1.0
 # 产物（由维护者创建 tag 并上传到 GitHub Release）：
 #   dist\riseofeseros_<Version>_windows_amd64.zip
-#   dist\riseofeseros_<Version>_linux_amd64.zip
 # 压缩包内容：主程序 + config.json + README.md（不含源码/内部资料）
+# 原版客户端仅支持 Windows，本项目只提供 Windows 服务端。
 param(
-    [Parameter(Mandatory = $true)][string]$Version,
-    [switch]$SkipLinux
+    [Parameter(Mandatory = $true)][string]$Version
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,22 +25,20 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号格式应为 X.Y.Z�
 if (-not (Test-Path $DistDir)) { New-Item -ItemType Directory -Force $DistDir | Out-Null }
 
 function New-Package {
-    param([string]$Goos, [string]$Goarch, [string]$Ext)
-
-    $stage = Join-Path $StageRoot "${Goos}_${Goarch}"
+    $stage = Join-Path $StageRoot 'windows_amd64'
     New-Item -ItemType Directory -Force $stage | Out-Null
 
-    $env:GOOS = $Goos
-    $env:GOARCH = $Goarch
+    $env:GOOS = 'windows'
+    $env:GOARCH = 'amd64'
     $env:CGO_ENABLED = '0'
-    $bin = Join-Path $stage ("riseofeseros$Ext")
+    $bin = Join-Path $stage 'riseofeseros.exe'
     & go build -trimpath -ldflags "-s -w -X main.version=$Version" -o $bin .\cmd\riseofeseros
-    if ($LASTEXITCODE -ne 0) { throw "go build failed ($Goos/$Goarch): $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { throw "go build failed (windows/amd64): $LASTEXITCODE" }
 
     Copy-Item (Join-Path $ServerDir 'configs\config.json') (Join-Path $stage 'config.json')
     Copy-Item (Join-Path $RepoRoot 'README.md') (Join-Path $stage 'README.md')
 
-    $zip = Join-Path $DistDir ("riseofeseros_{0}_{1}_{2}.zip" -f $Version, $Goos, $Goarch)
+    $zip = Join-Path $DistDir ("riseofeseros_{0}_windows_amd64.zip" -f $Version)
     if (Test-Path $zip) { Remove-Item $zip -Force }
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
     Write-Host "packaged: $zip"
@@ -49,12 +46,11 @@ function New-Package {
 
 try {
     Push-Location $ServerDir
-    New-Package -Goos 'windows' -Goarch 'amd64' -Ext '.exe'
-    if (-not $SkipLinux) { New-Package -Goos 'linux' -Goarch 'amd64' -Ext '' }
+    New-Package
 } finally {
     Remove-Item Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
     Pop-Location
     if (Test-Path $StageRoot) { Remove-Item $StageRoot -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-Write-Host "done. next: create tag v$Version and upload dist zips to GitHub Release."
+Write-Host "done. next: create tag v$Version and upload dist zip to GitHub Release."

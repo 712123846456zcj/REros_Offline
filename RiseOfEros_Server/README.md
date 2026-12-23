@@ -56,8 +56,7 @@ powershell -NoProfile -File .\RiseOfEros_Server\scripts\build.ps1
 powershell -NoProfile -File .\scripts\release.ps1 -Version 0.1.0
 ```
 
-产物：`dist\riseofeseros_<版本>_windows_amd64.zip`、`dist\riseofeseros_<版本>_linux_amd64.zip`
-（压缩包内含：主程序 + `config.json` + `README.md`）。
+产物：`dist\\riseofeseros_<版本>_windows_amd64.zip`（仅 Windows x64；压缩包内含：主程序 + `config.json` + `README.md`）。
 
 ## 目录
 

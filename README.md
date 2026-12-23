@@ -12,19 +12,18 @@ Rise of Eros（慾神幻想）的社区开源离线服务端（Online2Offline）
 
 ### 1. 下载
 
-到本仓库的 **Releases** 页面下载对应平台的压缩包：
+> 原版客户端仅支持 Windows，故本项目只提供 Windows x64 服务端。
 
-| 平台 | 文件 |
-|------|------|
-| Windows x64 | `riseofeseros_<版本>_windows_amd64.zip` |
-| Linux x64 | `riseofeseros_<版本>_linux_amd64.zip` |
+到本仓库的 **Releases** 页面下载：
+
+`riseofeseros_<版本>_windows_amd64.zip`
 
 ### 2. 解压
 
 压缩包解压后包含：
 
 ```
-riseofeseros.exe      服务端主程序（Linux 版为 riseofeseros）
+riseofeseros.exe      服务端主程序
 config.json           配置文件
 README.md             本教程
 ```
@@ -38,14 +37,6 @@ Windows（PowerShell 或 CMD）：
 ```powershell
 cd D:\RiseOfErosServer
 .\riseofeseros.exe -config .\config.json
-```
-
-Linux：
-
-```bash
-cd /opt/riseofeseros
-chmod +x ./riseofeseros
-./riseofeseros -config ./config.json
 ```
 
 命令行参数：
@@ -118,7 +109,7 @@ go build -trimpath -ldflags "-s -w -X main.version=0.1.0-dev" -o bin/riseofesero
 # 本地构建 → bin\riseofeseros.exe
 powershell -NoProfile -File .\scripts\build.ps1
 
-# 发行版打包（交叉编译 windows/linux amd64）→ dist\riseofeseros_<版本>_<平台>.zip
+# 发行版打包（windows/amd64）→ dist\riseofeseros_<版本>_windows_amd64.zip
 powershell -NoProfile -File .\scripts\release.ps1 -Version 0.1.0
 ```
 
