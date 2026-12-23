@@ -32,27 +32,35 @@ type Server struct {
 	mu           sync.Mutex
 	storageState []byte // 合并后的玩家存储（storage 消息：repeated key/value）
 	cleared      bool   // 是否已提交过 1-1 战斗结果（PATCH /stage/{id}）
+	cleared102   bool   // 是否已提交过 1-2 战斗结果（PATCH /stage/MainStageEasy0102）
+	gachaCount   int    // /gacha/play 调用次数（决定回放第几发的响应）
 
-	loginBody             []byte            // 已把 #1 字段替换为本地签发 jwt 的 /login 响应
-	battleStatusBody      []byte            // GET /battle_status 响应（空 protobuf）
-	stageBody             []byte            // POST /stage 响应（关卡令牌，默认/回退）
-	stageUpdateBody       []byte            // PATCH /stage/{id} 响应（战斗数据，默认/回退）
-	teamSetBody           []byte            // POST /team/set 响应
-	stageStartByID        map[string][]byte // stageId → POST /stage 响应
-	stageUpdateByID       map[string][]byte // stageId → PATCH /stage/{id} 响应
-	partialBody           []byte            // GET /player/partial 响应（按 proj 的投影数据）
-	partialAfterBody      []byte            // GET /player/partial 响应：1-1 通关后的投影数据（E22）
-	partialAfterGachaBody []byte            // GET /player/partial 响应：抽卡后的投影数据（E23）
-	gachaPlayBody         []byte            // POST /gacha/play 响应（E23）
-	gachaProbBody         []byte            // GET /gacha/probability/* 响应（E23）
-	storageBody           []byte
-	timeBody              []byte
-	infoJSON              []byte
-	globalJSON            []byte
-	sdkLoginJSON          []byte
-	sdkPlayerJSON         []byte
-	productsJSON          []byte
-	items                 []ItemRow // GM 物品表（data/tables/items.csv）
+	loginBody              []byte            // 已把 #1 字段替换为本地签发 jwt 的 /login 响应
+	battleStatusBody       []byte            // GET /battle_status 响应（空 protobuf）
+	stageBody              []byte            // POST /stage 响应（关卡令牌，默认/回退）
+	stageUpdateBody        []byte            // PATCH /stage/{id} 响应（战斗数据，默认/回退）
+	teamSetBody            []byte            // POST /team/set 响应
+	teamSetEasy0102Body    []byte            // POST /team/set 响应（1-2 教学进度）
+	stageStartByID         map[string][]byte // stageId → POST /stage 响应
+	stageUpdateByID        map[string][]byte // stageId → PATCH /stage/{id} 响应
+	partialBody            []byte            // GET /player/partial 响应（按 proj 的投影数据）
+	partialAfterBody       []byte            // GET /player/partial 响应：1-1 通关后的投影数据（E22）
+	partialAfterGachaBody  []byte            // GET /player/partial 响应：抽卡后的投影数据（E23）
+	partialAfterGacha2Body []byte            // GET /player/partial 响应：1-2/ Avg01B 通关后的投影数据（E23）
+	postGachaStorage       []byte            // 抽卡后客户端应写回的 storage 块（含 TUTORIAL 的 "1-2" 标记）
+	gachaPlayBody          []byte            // POST /gacha/play 第 1 发响应（E23）
+	gachaPlay2Body         []byte            // POST /gacha/play 第 2 发响应（E23）
+	gachaProbBody          []byte            // GET /gacha/probability/* 响应（E23）
+	playerCountsBody       []byte            // POST /player/counts 响应（E23）
+	missionRewardBody      []byte            // POST /player/mission/reward 响应（E23）
+	storageBody            []byte
+	timeBody               []byte
+	infoJSON               []byte
+	globalJSON             []byte
+	sdkLoginJSON           []byte
+	sdkPlayerJSON          []byte
+	productsJSON           []byte
+	items                  []ItemRow // GM 物品表（data/tables/items.csv）
 }
 
 // New 从 dataDir/replay 载入回放数据。
@@ -71,19 +79,29 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	s.stageBody = read("stage_start.proto")
 	s.stageUpdateBody = read("stage_avg01a.proto")
 	s.teamSetBody = read("team_set.proto")
+	s.teamSetEasy0102Body = read("team_set_easy0102.proto")
 	s.stageStartByID = map[string][]byte{
 		"MainStageAvg01A":   s.stageBody,
 		"MainStageEasy0101": read("stage_start_easy0101.proto"),
+		"MainStageEasy0102": read("stage_start_easy0102.proto"),
+		"MainStageAvg01B":   read("stage_start_avg01b.proto"),
 	}
 	s.stageUpdateByID = map[string][]byte{
 		"MainStageAvg01A":   s.stageUpdateBody,
 		"MainStageEasy0101": read("stage_easy0101.proto"),
+		"MainStageEasy0102": read("stage_easy0102.proto"),
+		"MainStageAvg01B":   read("stage_avg01b.proto"),
 	}
 	s.partialBody = read("player_partial.proto")
 	s.partialAfterBody = read("player_partial_after.proto")
 	s.partialAfterGachaBody = read("player_partial_after_gacha29.proto")
+	s.partialAfterGacha2Body = read("player_partial_after_gacha2.proto")
+	s.postGachaStorage = read("storage_gacha_entry.proto")
 	s.gachaPlayBody = read("gacha_play.proto")
+	s.gachaPlay2Body = read("gacha_play2.proto")
 	s.gachaProbBody = read("gacha_probability_resident.proto")
+	s.playerCountsBody = read("player_counts.proto")
+	s.missionRewardBody = read("mission_reward.proto")
 	s.storageBody = read("storage.proto")
 	s.timeBody = read("time.proto")
 	s.infoJSON = read("info.json")
@@ -97,6 +115,7 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	if b, err := os.ReadFile(filepath.Join(s.stateDir, "storage.proto")); err == nil && len(b) > 0 {
 		s.storageState = b
 	}
+	s.loadProgress()
 	// GM 改动后的登录快照（data/state/login.proto）优先于回放原件。
 	if b, err := os.ReadFile(filepath.Join(s.stateDir, "login.proto")); err == nil && len(b) > 0 {
 		s.loginBody = b
@@ -200,7 +219,11 @@ func (s *Server) Handler() http.Handler {
 			// PATCH = 战斗结果提交；之后 /player/partial 返回通关态投影（E22）。
 			s.mu.Lock()
 			s.cleared = true
+			if id == "MainStageEasy0102" {
+				s.cleared102 = true
+			}
 			s.mu.Unlock()
+			s.saveProgress()
 		}
 		if b, ok := s.stageUpdateByID[id]; ok && len(b) > 0 {
 			writeProto(w, b)
@@ -210,19 +233,48 @@ func (s *Server) Handler() http.Handler {
 	})
 	// 编队设置（E21）。
 	mux.HandleFunc("/team/set", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(s.tutorialFlags(), "1-2") && len(s.teamSetEasy0102Body) > 0 {
+			writeProto(w, s.teamSetEasy0102Body)
+			return
+		}
 		writeProto(w, s.teamSetBody)
 	})
-	// 抽卡（E23）。
+	// 抽卡（E23）：按调用次数回放第 1/2 发结果；抽卡成功即把教学状态推进到 1-2（线上由客户端 PUT 写回）。
 	mux.HandleFunc("/gacha/play", func(w http.ResponseWriter, r *http.Request) {
-		writeProto(w, s.gachaPlayBody)
+		s.mu.Lock()
+		s.gachaCount++
+		body := s.gachaPlayBody
+		if s.gachaCount > 1 && len(s.gachaPlay2Body) > 0 {
+			body = s.gachaPlay2Body
+		}
+		merged := s.storageState
+		if len(s.postGachaStorage) > 0 {
+			merged = mergeStorage(s.storageState, s.postGachaStorage)
+			s.storageState = merged
+		}
+		s.mu.Unlock()
+		if len(s.postGachaStorage) > 0 {
+			s.saveState(merged)
+		}
+		s.saveProgress()
+		writeProto(w, body)
 	})
 	mux.HandleFunc("/gacha/probability/", func(w http.ResponseWriter, r *http.Request) {
 		writeProto(w, s.gachaProbBody)
+	})
+	// 玩家计数/任务奖励（E23）。
+	mux.HandleFunc("/player/counts", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(w, s.playerCountsBody)
+	})
+	mux.HandleFunc("/player/mission/reward", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(w, s.missionRewardBody)
 	})
 	// 大厅进入章节时的投影数据（E20）；按教学进度返回通关态投影（E22/E23），避免教程循环。
 	mux.HandleFunc("/player/partial", func(w http.ResponseWriter, r *http.Request) {
 		flags := s.tutorialFlags()
 		switch {
+		case strings.Contains(flags, "1-2") && s.isCleared102() && len(s.partialAfterGacha2Body) > 0:
+			writeProto(w, s.partialAfterGacha2Body)
 		case strings.Contains(flags, "1-2") && len(s.partialAfterGachaBody) > 0:
 			writeProto(w, s.partialAfterGachaBody)
 		case s.isCleared() || strings.Contains(flags, "GachaOnce"):
@@ -263,6 +315,12 @@ func (s *Server) isCleared() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.cleared
+}
+
+func (s *Server) isCleared102() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cleared102
 }
 
 // tutorialFlagsOf 从 storage 消息里取 TUTORIAL_FLAG_DATA 的值并 base64 解码。
@@ -392,6 +450,46 @@ func (s *Server) saveState(b []byte) {
 	}
 	if err := os.WriteFile(filepath.Join(s.stateDir, "storage.proto"), b, 0o644); err != nil {
 		s.log.Warn("save state failed", "err", err)
+	}
+}
+
+// progress 是跨进程持久化的进度标记（教学/关卡/抽卡计数），避免重启后回到旧投影。
+type progress struct {
+	Cleared    bool `json:"cleared"`
+	Cleared102 bool `json:"cleared102"`
+	GachaCount int  `json:"gacha_count"`
+}
+
+func (s *Server) progressPath() string {
+	return filepath.Join(s.stateDir, "progress.json")
+}
+
+func (s *Server) loadProgress() {
+	b, err := os.ReadFile(s.progressPath())
+	if err != nil || len(b) == 0 {
+		return
+	}
+	var p progress
+	if json.Unmarshal(b, &p) != nil {
+		return
+	}
+	s.cleared = p.Cleared
+	s.cleared102 = p.Cleared102
+	s.gachaCount = p.GachaCount
+}
+
+func (s *Server) saveProgress() {
+	s.mu.Lock()
+	p := progress{Cleared: s.cleared, Cleared102: s.cleared102, GachaCount: s.gachaCount}
+	s.mu.Unlock()
+	if err := os.MkdirAll(s.stateDir, 0o755); err != nil {
+		s.log.Warn("save progress mkdir failed", "err", err)
+		return
+	}
+	if b, err := json.Marshal(p); err == nil {
+		if err := os.WriteFile(s.progressPath(), b, 0o644); err != nil {
+			s.log.Warn("save progress failed", "err", err)
+		}
 	}
 }
 
