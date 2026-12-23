@@ -22,6 +22,8 @@ type Config struct {
 	Game Server `json:"game"`
 	// API 是离线回放面（HTTPS，自签证书），空地址表示不启用。
 	API Server `json:"api"`
+	// GM 是 GM 工具面（HTTP 网页），空地址表示不启用。
+	GM Server `json:"gm"`
 	// LogLevel 支持 debug / info / warn / error。
 	LogLevel string `json:"log_level"`
 	// ProbeHexLimit 是裸读探针单条日志最多打印的字节数。
@@ -35,6 +37,7 @@ func Default() Config {
 		HTTP:          Server{Addr: "127.0.0.1:8080"},
 		Game:          Server{Addr: "127.0.0.1:7777"},
 		API:           Server{Addr: "127.0.0.1:8443"},
+		GM:            Server{Addr: "127.0.0.1:8082"},
 		LogLevel:      "info",
 		ProbeHexLimit: 256,
 	}

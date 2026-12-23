@@ -57,7 +57,7 @@ func (a *App) Run(ctx context.Context) error {
 	}()
 
 	// 离线回放面（HTTPS + 自签证书）。replay 数据缺失时只记日志继续跑其它面。
-	var apiSrv *http.Server
+	var apiSrv, gmSrv *http.Server
 	if a.cfg.API.Addr != "" {
 		off, oerr := offline.New(a.cfg.DataDir, a.log)
 		if oerr != nil {
@@ -69,6 +69,11 @@ func (a *App) Run(ctx context.Context) error {
 			_ = gameLn.Close()
 			return lerr
 		} else {
+			if ierr := off.LoadItemTable(filepath.Join(a.cfg.DataDir, "tables", "items.csv")); ierr != nil {
+				a.log.Warn("gm item table not loaded", "err", ierr)
+			} else {
+				a.log.Info("gm item table loaded", "rows", len(off.Items()))
+			}
 			apiSrv = &http.Server{Handler: off.Handler(), TLSConfig: tlsCfg}
 			go func() {
 				a.log.Info("offline api listening", "addr", apiLn.Addr().String())
@@ -76,6 +81,19 @@ func (a *App) Run(ctx context.Context) error {
 					errCh <- err
 				}
 			}()
+			if a.cfg.GM.Addr != "" {
+				if gmLn, gerr := net.Listen("tcp", a.cfg.GM.Addr); gerr != nil {
+					a.log.Warn("gm disabled", "err", gerr)
+				} else {
+					gmSrv = &http.Server{Handler: off.GMHandler()}
+					go func() {
+						a.log.Info("gm listening", "addr", gmLn.Addr().String())
+						if err := gmSrv.Serve(gmLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+							errCh <- err
+						}
+					}()
+				}
+			}
 		}
 	}
 
@@ -101,6 +119,9 @@ func (a *App) Run(ctx context.Context) error {
 		_ = srv.Shutdown(shutdownCtx)
 		if apiSrv != nil {
 			_ = apiSrv.Shutdown(shutdownCtx)
+		}
+		if gmSrv != nil {
+			_ = gmSrv.Shutdown(shutdownCtx)
 		}
 		_ = gameLn.Close()
 		return nil
