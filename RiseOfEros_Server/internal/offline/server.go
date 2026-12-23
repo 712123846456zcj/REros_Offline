@@ -283,6 +283,15 @@ func (s *Server) Handler() http.Handler {
 			writeProto(w, s.partialBody)
 		}
 	})
+	// 蜜室/角色胶片解锁等 POST（E24）：暂无抓包响应，先回最近一份玩家快照（任务领奖 seq45），
+	// 至少让客户端解析成功（空 body 会被判成「资料已更新」）。
+	mux.HandleFunc("/player/character/", func(w http.ResponseWriter, r *http.Request) {
+		body := s.missionRewardBody
+		if len(body) == 0 {
+			body = s.gachaPlay2Body
+		}
+		writeProto(w, body)
+	})
 	// 门户（Erolabs 登录页）最小占位。
 	mux.HandleFunc("/api/v2/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
