@@ -1,4 +1,4 @@
-# 构建脚本：编译服务端到 bin\riseofeseros.exe
+﻿# 构建脚本：编译服务端到 bin\riseofeseros.exe
 # 用法：powershell -NoProfile -File .\scripts\build.ps1
 # 需要 go 在 PATH 中（或本地有仓库级 tools\env.ps1 便携环境时会自动激活）
 $ErrorActionPreference = 'Stop'

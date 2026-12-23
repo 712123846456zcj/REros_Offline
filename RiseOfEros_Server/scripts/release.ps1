@@ -1,4 +1,4 @@
-# 发行版构建脚本：交叉编译多平台二进制并打包到 dist\
+﻿# 发行版构建脚本：交叉编译多平台二进制并打包到 dist\
 # 用法：powershell -NoProfile -File .\scripts\release.ps1 -Version 0.1.0
 # 产物（由维护者创建 tag 并上传到 GitHub Release）：
 #   dist\riseofeseros_<Version>_windows_amd64.zip
