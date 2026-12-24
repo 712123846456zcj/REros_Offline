@@ -19,12 +19,26 @@ type shopItem struct {
 }
 
 // shopCommodity 是 GET /player/partial?proj=shops 某页内的一条商品：
-// {1:Id, 2:Cost, 3:CostCopy, 6:Reward, 7:RewardCopy, 8, 9, 10, 11:MetaJSON, 12, 13:CheckString}。
+// {1:Id, 2:Cost, 3:CostCopy, 6:Reward, 7:Content(重复), 8, 9, 10, 11:MetaJSON, 12, 13:CheckString}。
+// Reward 是主商品：普通商品即发放物（#7 为其副本）；礼包类商品 #6.Kind=="ProductNode"
+// （礼包壳，如 Vip_Reward17 / Vip_PPack17），真正发放的是 #7 内容列表（金币、药水、徽章等）。
 type shopCommodity struct {
-	ID     string
-	Cost   shopItem
-	Reward shopItem
-	Check  string
+	ID      string
+	Cost    shopItem
+	Reward  shopItem
+	Rewards []shopItem
+	Check   string
+}
+
+// grantItems 返回该商品实际发放的物品列表。
+func (c shopCommodity) grantItems() []shopItem {
+	if c.Reward.Kind == "ProductNode" && len(c.Rewards) > 0 {
+		return c.Rewards
+	}
+	if c.Reward.ID != "" {
+		return []shopItem{c.Reward}
+	}
+	return c.Rewards
 }
 
 func parseShopItemMsg(b []byte) shopItem {
@@ -103,6 +117,8 @@ func parseShopCommodities(pageBody []byte) []shopCommodity {
 				c.Cost = parseShopItemMsg(g.Data)
 			case g.Num == 6 && g.Wire == 2 && c.Reward.ID == "":
 				c.Reward = parseShopItemMsg(g.Data)
+			case g.Num == 7 && g.Wire == 2:
+				c.Rewards = append(c.Rewards, parseShopItemMsg(g.Data))
 			case g.Num == 13 && g.Wire == 2:
 				c.Check = string(g.Data)
 			}
@@ -112,6 +128,19 @@ func parseShopCommodities(pageBody []byte) []shopCommodity {
 		}
 	}
 	return out
+}
+
+// findShopCommodityRaw 返回页 body 里 commodityId 对应的 Commodity 原始消息（repeated #4）。
+func findShopCommodityRaw(pageBody []byte, commodityID string) []byte {
+	for _, f := range mustFields(pageBody) {
+		if f.Num != 4 || f.Wire != 2 {
+			continue
+		}
+		if protoStringField(f.Data, 1) == commodityID {
+			return f.Data
+		}
+	}
+	return nil
 }
 
 // parseShopBuyRequest 解 POST /shop/buy：{1: shopId, 2: pageId, 3: commodityId, 4: check, 5: count}。
@@ -162,7 +191,16 @@ func (s *Server) commitShopBuyLocked(reqBody []byte, now uint64) ([]byte, int, e
 	if check != "" && com.Check != "" && check != com.Check {
 		return nil, http.StatusBadRequest, errors.New("shop buy: check string mismatch")
 	}
-	if com.Cost.ID == "" || com.Reward.ID == "" {
+	// VIP 限定商品：服务端同样校验档案 VIP 等级（与 shops 投影里重算的 criteriaFulfill 一致）。
+	if raw := findShopCommodityRaw(pageBody, commodityID); raw != nil {
+		if lvl, limited := shopVipLimitedLevel(raw); limited {
+			if vip := s.currentVipLevelLocked(); vip < lvl {
+				return nil, http.StatusConflict, fmt.Errorf("vip level too low (%d < %d)", vip, lvl)
+			}
+		}
+	}
+	rewards := com.grantItems()
+	if com.Cost.ID == "" || len(rewards) == 0 {
 		return nil, http.StatusBadRequest, errors.New("shop buy: commodity has no cost or reward")
 	}
 
@@ -209,36 +247,59 @@ func (s *Server) commitShopBuyLocked(reqBody []byte, now uint64) ([]byte, int, e
 
 	var records [][]byte
 	var suitAdd []byte
-	if com.Reward.Kind == "BattleSuit" {
-		for n := uint64(0); n < count; n++ {
-			id := com.Reward.ID
-			if owned[id] {
-				records = append(records, gachaRewardRecord(id, "BattleSuit", nil))
-				continue
-			}
-			level := s.rewardLevel(id, "BattleSuit")
-			if level < 0 {
-				level = 0
-			}
-			r := gachaReward{id: id, kind: "BattleSuit", count: 1}
-			ownedState, popup, err := makeGachaInstance(s.gachaPlay2Body, r, id, strconv.Itoa(level), now)
-			if err != nil {
-				return nil, http.StatusServiceUnavailable, err
-			}
-			suitAdd = pbwire.AppendBytes(suitAdd, 1, gachaEntry(id, ownedState))
-			owned[id] = true
-			records = append(records, gachaRewardRecord(id, "BattleSuit", popup))
+	var outfitIDs []string
+	for _, rw := range rewards {
+		if rw.Kind == "Outfit" && rw.ID != "" {
+			outfitIDs = append(outfitIDs, rw.ID)
 		}
-	} else {
-		rewardCount := com.Reward.Count * count
+		if rw.Kind == "BattleSuit" {
+			n := rw.Count * count
+			if n == 0 {
+				n = count
+			}
+			for i := uint64(0); i < n; i++ {
+				id := rw.ID
+				if owned[id] {
+					records = append(records, gachaRewardRecord(id, "BattleSuit", nil))
+					continue
+				}
+				level := s.rewardLevel(id, "BattleSuit")
+				if level < 0 {
+					level = 0
+				}
+				r := gachaReward{id: id, kind: "BattleSuit", count: 1}
+				ownedState, popup, err := makeGachaInstance(s.gachaPlay2Body, r, id, strconv.Itoa(level), now)
+				if err != nil {
+					return nil, http.StatusServiceUnavailable, err
+				}
+				suitAdd = pbwire.AppendBytes(suitAdd, 1, gachaEntry(id, ownedState))
+				owned[id] = true
+				records = append(records, gachaRewardRecord(id, "BattleSuit", popup))
+			}
+			continue
+		}
+		if rw.ID == "" || rw.Kind == "" {
+			return nil, http.StatusBadRequest, fmt.Errorf("shop buy: commodity %q has malformed reward", commodityID)
+		}
+		rewardCount := rw.Count * count
 		if rewardCount == 0 {
 			rewardCount = count
 		}
-		if login, _, err = GiveItem(login, com.Reward.ID, com.Reward.Kind, int64(rewardCount)); err != nil {
+		if login, _, err = GiveItem(login, rw.ID, rw.Kind, int64(rewardCount)); err != nil {
 			return nil, http.StatusInternalServerError, err
 		}
-		have[com.Reward.ID] += rewardCount
-		records = append(records, gachaRewardRecordCount(com.Reward.ID, com.Reward.Kind, rewardCount, nil))
+		have[rw.ID] += rewardCount
+		records = append(records, gachaRewardRecordCount(rw.ID, rw.Kind, rewardCount, nil))
+	}
+
+	// 外观（Outfit）：客户端的拥有判定读 Outfits 模块（模块 50）的实例表，不读背包，需同步补实例。
+	outfitsAdded := 0
+	if len(outfitIDs) > 0 {
+		var oerr error
+		login, outfitsAdded, oerr = ensureOutfitInstances(login, outfitIDs, now)
+		if oerr != nil {
+			return nil, http.StatusInternalServerError, oerr
+		}
 	}
 
 	top, blocks, err := splitBlk2(login)
@@ -288,6 +349,9 @@ func (s *Server) commitShopBuyLocked(reqBody []byte, now uint64) ([]byte, int, e
 	delta = pbwire.AppendBytes(delta, 2, blocks[invIdx].Data)
 	if len(suitAdd) > 0 {
 		delta = pbwire.AppendBytes(delta, 2, pbwire.AppendBytes(nil, 5, mustModule(blocks, suitIdx, 5)))
+	}
+	if outfitsAdded > 0 {
+		delta = appendModuleDelta(delta, blocks, outfitsModuleNumber)
 	}
 	if erosChanged {
 		delta = appendModuleDelta(delta, blocks, erosModuleNumber)

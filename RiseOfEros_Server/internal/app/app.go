@@ -84,6 +84,11 @@ func (a *App) Run(ctx context.Context) error {
 			} else {
 				a.log.Info("player level table loaded")
 			}
+			if verr := off.LoadVipLevels(filepath.Join(a.cfg.DataDir, "tables", "vip_levels.csv")); verr != nil {
+				a.log.Warn("vip level table not loaded", "err", verr)
+			} else {
+				a.log.Info("vip level table loaded", "rows", off.VipLevelsCount())
+			}
 			if eerr := off.LoadStageExp(filepath.Join(a.cfg.DataDir, "tables", "stage_exp.csv")); eerr != nil {
 				a.log.Warn("stage exp table not loaded", "err", eerr)
 			} else {
@@ -98,6 +103,31 @@ func (a *App) Run(ctx context.Context) error {
 				a.log.Warn("equipment table not loaded", "err", qerr)
 			} else {
 				a.log.Info("equipment table loaded", "rows", off.EquipmentRows())
+				if n, merr := off.FixLegacyEquipmentStats(); merr != nil {
+					a.log.Warn("equipment stats migration failed", "err", merr)
+				} else if n > 0 {
+					a.log.Info("equipment stats migrated", "items", n)
+				}
+			}
+			if n, merr := off.FixBattleSuitSlots(); merr != nil {
+				a.log.Warn("battle suit slot migration failed", "err", merr)
+			} else if n > 0 {
+				a.log.Info("battle suit slots migrated", "suits", n)
+			}
+			if n, oerr := off.SyncOutfitsFromInventory(uint64(time.Now().Unix())); oerr != nil {
+				a.log.Warn("outfit instance migration failed", "err", oerr)
+			} else if n > 0 {
+				a.log.Info("outfit instances migrated", "items", n)
+			}
+			if n, ferr := off.FixOutfitsModule(uint64(time.Now().Unix())); ferr != nil {
+				a.log.Warn("outfit module layout migration failed", "err", ferr)
+			} else if n > 0 {
+				a.log.Info("outfit module layout migrated", "items", n)
+			}
+			if n, perr := off.PruneInventoryLeftovers(); perr != nil {
+				a.log.Warn("inventory prune failed", "err", perr)
+			} else if n > 0 {
+				a.log.Info("inventory leftovers pruned", "items", n)
 			}
 			apiSrv = &http.Server{Handler: off.Handler(), TLSConfig: tlsCfg}
 			go func() {

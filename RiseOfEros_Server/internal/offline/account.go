@@ -336,11 +336,17 @@ func GiveItem(login []byte, id, typ string, delta int64) ([]byte, InvItem, error
 		}
 		// 命中：改 count
 		newCount := int64(cur.Count) + delta
-		if newCount < 0 {
-			newCount = 0
-		}
 		if cur.Type == "" {
 			cur.Type = typ
+		}
+		if newCount <= 0 {
+			// 归零即从背包移除条目：残留 count=0 的条目会让客户端报
+			// `[ItemProperties] Item id [...] not found.`（见 PruneInventory）。
+			entries = append(entries[:ei], entries[ei+1:]...)
+			res.Type = cur.Type
+			res.Count = 0
+			found = true
+			break
 		}
 		// 重建 item 字段列表
 		var newItem []pbwire.Field
@@ -368,8 +374,9 @@ func GiveItem(login []byte, id, typ string, delta int64) ([]byte, InvItem, error
 		if typ == "" {
 			return login, InvItem{}, fmt.Errorf("item %q not in inventory and no type given", id)
 		}
-		if delta < 0 {
-			delta = 0
+		if delta <= 0 {
+			// 不存在且没增量：不新建空条目（保持背包干净）。
+			return login, InvItem{ID: id, Type: typ}, nil
 		}
 		ent := pbwire.AppendBytes(nil, 1, []byte(id))
 		ent = pbwire.AppendBytes(ent, 2, itemMsg(id, typ, uint64(delta)))
@@ -382,6 +389,92 @@ func GiveItem(login []byte, id, typ string, delta int64) ([]byte, InvItem, error
 		return login, InvItem{}, err
 	}
 	return rebuildBlk2(top, blk2), res, nil
+}
+
+// PruneInventory 清理背包里的 ProductNode 礼包壳条目：18:23 修礼包发放之前，
+// 购买礼包会把壳（如 Vip_Reward17）直接发进背包，而客户端 ItemProperties 查不到，
+// 每次启动都会报 `[ItemProperties] Item id [...] not found.`。
+// 只删 ProductNode 壳（0 数量但 id 合法的原生存档条目不在此列）。幂等，返回删掉的条目数。
+func PruneInventory(login []byte) ([]byte, int, error) {
+	top, blk2, err := splitBlk2(login)
+	if err != nil {
+		return login, 0, err
+	}
+	idx := findInventoryBlock(blk2)
+	if idx < 0 {
+		return login, 0, errors.New("inventory block not found")
+	}
+	fs, err := blockFields(blk2, idx)
+	if err != nil {
+		return login, 0, err
+	}
+	entriesFieldIdx := -1
+	var entries []pbwire.Field
+	for i, f := range fs {
+		if f.Num == 3 && f.Wire == 2 {
+			entries, _ = pbwire.Decode(f.Data)
+			entriesFieldIdx = i
+			break
+		}
+	}
+	if entriesFieldIdx < 0 {
+		return login, 0, errors.New("inventory entries not found")
+	}
+	kept := make([]pbwire.Field, 0, len(entries))
+	dropped := 0
+	for _, e := range entries {
+		if e.Num != 1 || e.Wire != 2 {
+			kept = append(kept, e)
+			continue
+		}
+		ef, derr := pbwire.Decode(e.Data)
+		if derr != nil || len(ef) == 0 {
+			kept = append(kept, e)
+			continue
+		}
+		var id, typ string
+		for _, x := range ef {
+			switch x.Num {
+			case 1:
+				id = string(x.Data)
+			case 2:
+				if sub, serr := pbwire.Decode(x.Data); serr == nil {
+					for _, y := range sub {
+						if y.Num == 2 {
+							typ = string(y.Data)
+						}
+					}
+				}
+			}
+		}
+		if id != "" && typ == "ProductNode" {
+			dropped++
+			continue
+		}
+		kept = append(kept, e)
+	}
+	if dropped == 0 {
+		return login, 0, nil
+	}
+	fs[entriesFieldIdx].Data = encodeFields(kept)
+	if err := setBlockFields(blk2, idx, fs); err != nil {
+		return login, 0, err
+	}
+	return rebuildBlk2(top, blk2), dropped, nil
+}
+
+// PruneInventoryLeftovers 启动迁移：清理背包垃圾条目并落盘。
+func (s *Server) PruneInventoryLeftovers() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	updated, n, err := PruneInventory(s.loginBody)
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	if err := s.writeLoginStateLocked(updated); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // Mails 读取 /login 邮箱里的邮件。

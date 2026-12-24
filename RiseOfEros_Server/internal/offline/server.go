@@ -40,10 +40,13 @@ type Server struct {
 	gachaCount   int                     // /gacha/play 调用次数（决定回放第几发的响应）
 	stageStars   map[string]int          // stageId → 已结算星数（进度，落 progress.json.stages）
 	stageRewards map[string]*stageReward // /login 顶层 #3 关卡奖励表（客户端「固定奖励」面板同源）
+	vipLevels    []VipLevelRow           // SETTINGS VipLevels（VIP 经验→等级，vip_levels.csv；未加载用内置阈值）
 
 	equipment        map[string]*EquipmentRow         // 装备静态表（equipment.csv）
 	equipmentStats   map[string]*equipmentStatRow     // 装备词条区间（equipment_stat.csv）
 	equipmentSubPool map[string][]equipmentStatWeight // 副词条池（equipment_stat_pool.csv）
+	equipmentSetPool map[string][]equipmentSetWeight  // 套装池 → 套装 Id（equipment_set_pool.csv）
+	equipmentSetIDs  map[string]bool                  // 合法套装 Id（equipment_set.csv）
 	rev              uint64                           // 合成/改写 delta 响应尾部的修订号（field4），必须高于客户端当前值
 
 	loginBody              []byte            // 已把 #1 字段替换为本地签发 jwt 的 /login 响应
@@ -69,6 +72,8 @@ type Server struct {
 	partialSignInBody      []byte            // GET /player/partial?proj=sign_ins 响应（未签到，E26）
 	partialSignInAfterBody []byte            // GET /player/partial?proj=sign_ins 响应（已签到，E26）
 	partialShopsBody       []byte            // GET /player/partial?proj=shops 响应（E26）
+	shopsVipBody           []byte            // partialShopsBody 按 VIP 等级重算 criteriaFulfill 的缓存
+	shopsVipLevel          uint64            // shopsVipBody 对应的 VIP 等级
 	signInBody             []byte            // POST /sign_in/sign 响应（E26）
 	storageBody            []byte
 	timeBody               []byte
@@ -171,6 +176,17 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 				return nil, fmt.Errorf("persist gacha affordable refresh: %w", err)
 			}
 		}
+	}
+	// 开局 VIP：档案模块 #12 = LevelExp{1: level, 2: exp}；低于目标时抬到 VIP 17 / 624950 经验并落盘。
+	if vip, changed := applyStartVip(s.loginBody); changed {
+		s.loginBody = vip
+		if localLogin {
+			if err := s.writeLoginStateLocked(vip); err != nil {
+				return nil, fmt.Errorf("persist start vip: %w", err)
+			}
+		}
+		lv, exp := ProfileVip(vip)
+		s.log.Info("start vip applied", "level", lv, "exp", exp)
 	}
 	if err := s.initToken(); err != nil {
 		return nil, err
@@ -311,6 +327,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/gacha/reward", s.handleGachaReward)
 	// 商店购买（E31）：凭证兑换箱等走 POST /shop/buy，按 /player/partial?proj=shops 的页内商品扣费发奖。
 	mux.HandleFunc("/shop/buy", s.handleShopBuy)
+	// 货币兑换（ItemExchange 表，如 神之玉→梦之晶）：POST /player/exchange。
+	mux.HandleFunc("/player/exchange", s.handlePlayerExchange)
 	// 邮箱领取：POST /player/mailbox/redeem（repeated #1 = 邮件 id 列表）。
 	mux.HandleFunc("/player/mailbox/redeem", s.handleMailboxRedeem)
 	// 邮箱删除已读：DELETE /player/mailbox（删除 #9 read=1 或 #8 itemGiven=1 的邮件）。
@@ -342,7 +360,10 @@ func (s *Server) Handler() http.Handler {
 				return
 			case "shops":
 				if len(s.partialShopsBody) > 0 {
-					writeProto(w, s.partialShopsBody)
+					s.mu.Lock()
+					body := s.shopsBodyLocked()
+					s.mu.Unlock()
+					writeProto(w, body)
 					return
 				}
 			}
@@ -376,7 +397,7 @@ func (s *Server) Handler() http.Handler {
 			if len(body) == 0 {
 				body = s.missionRewardBody
 			}
-			s.applyCharacterDelta(body)
+			body = s.applyCharacterDelta(body)
 			s.log.Info("character film unlock", "path", p, "len", len(body))
 			writeProto(w, body)
 		case strings.HasSuffix(p, "/eros/play"):
@@ -384,7 +405,7 @@ func (s *Server) Handler() http.Handler {
 			if len(body) == 0 {
 				body = s.missionRewardBody
 			}
-			s.applyCharacterDelta(body)
+			body = s.applyCharacterDelta(body)
 			s.log.Info("character eros play", "path", p, "len", len(body))
 			writeProto(w, body)
 		case strings.HasSuffix(p, "/eros/check"):
@@ -407,7 +428,7 @@ func (s *Server) Handler() http.Handler {
 		if len(body) == 0 {
 			body = s.missionRewardBody
 		}
-		s.applyCharacterDelta(body)
+		body = s.applyCharacterDelta(body)
 		s.markSignedIn()
 		s.log.Info("sign_in sign", "len", len(body))
 		writeProto(w, body)
@@ -534,24 +555,84 @@ func tutorialRawLen(v []byte) int {
 
 // applyCharacterDelta 把蜜室胶片解锁/播放的「玩家模块增量」响应并入 /login 快照并落盘（E25），
 // 这样客户端重启重新 /login 后胶片仍是解锁态、解锁奖励也还在背包里。
-func (s *Server) applyCharacterDelta(delta []byte) {
+// 返回值是要回给客户端的增量：其中模块 2（档案）已换成快照当前值——回放增量里的 #2 是抓包当时的
+// 教程期账号态（Lv2 / VIP1），直接回给客户端会把大厅 UI 冲回新手态（2026-12-24 18:34 实测）。
+func (s *Server) applyCharacterDelta(delta []byte) []byte {
 	if len(delta) == 0 {
-		return
+		return delta
 	}
 	s.mu.Lock()
 	merged, err := mergeLoginModules(s.loginBody, delta)
 	if err == nil {
 		err = s.writeLoginStateLocked(merged)
 	}
+	var body []byte
+	if err == nil {
+		if blk := loginModuleBlock(merged, 2); len(blk) > 0 {
+			body = replaceDeltaModule(delta, 2, blk)
+		}
+	}
 	s.mu.Unlock()
 	if err != nil {
 		s.log.Warn("apply login delta failed", "err", err)
+		return delta
 	}
+	if len(body) == 0 {
+		return delta
+	}
+	return body
+}
+
+// loginModuleBlock 取登录快照里某模块号的原始块（外层是 { 模块号: 模块消息 } 的包装字节）。
+func loginModuleBlock(login []byte, num int) []byte {
+	_, blk2, err := splitBlk2(login)
+	if err != nil {
+		return nil
+	}
+	for _, f := range blk2 {
+		if f.Num != 2 || f.Wire != 2 {
+			continue
+		}
+		fs, err := pbwire.Decode(f.Data)
+		if err != nil || len(fs) == 0 || fs[0].Num != num {
+			continue
+		}
+		return f.Data
+	}
+	return nil
+}
+
+// replaceDeltaModule 把玩家模块增量响应里某个模块号的块换成给定块，其余字段原样保留。
+func replaceDeltaModule(delta []byte, num int, block []byte) []byte {
+	if len(block) == 0 {
+		return delta
+	}
+	fs, err := pbwire.Decode(delta)
+	if err != nil {
+		return delta
+	}
+	changed := false
+	for i := range fs {
+		if fs[i].Num != 2 || fs[i].Wire != 2 {
+			continue
+		}
+		inner, err := pbwire.Decode(fs[i].Data)
+		if err != nil || len(inner) == 0 || inner[0].Num != num {
+			continue
+		}
+		fs[i].Data = block
+		changed = true
+	}
+	if !changed {
+		return delta
+	}
+	return encodeFields(fs)
 }
 
 // mergeLoginModules 把一份玩家模块增量并入 /login 快照的 #2（账号快照）。
 // 增量响应结构：顶层 repeated #2，每个块解出来的首字段编号即模块号（E25 实测）；
 // /login 的 #2 里也是同编号的 #2 块。同号模块整块替换，快照里没有的模块追加到末尾。
+// 例外：模块 2（档案）永远保留快照值，增量里的 #2 来自旧抓包账号态，整块替换会冲掉等级/VIP/钱包进度。
 func mergeLoginModules(login, delta []byte) ([]byte, error) {
 	top, blk2, err := splitBlk2(login)
 	if err != nil {
@@ -590,6 +671,12 @@ func mergeLoginModules(login, delta []byte) ([]byte, error) {
 			continue
 		}
 		if d, ok := modules[fs[0].Num]; ok {
+			if fs[0].Num == 2 {
+				// 档案模块（#2）：等级/经验/VIP/钱包等玩家进度由本服维护。回放增量（蜜室解锁/播放、签到）里的
+				// #2 是抓包当时的教程期账号态（Lv2 / VIP1 / 金币 12500），整块替换会把 VIP17、Lv4 冲回新手态。
+				delete(modules, fs[0].Num)
+				continue
+			}
 			if fs[0].Num == 3 {
 				// 背包模块（#3）：按 itemId 取数量并集，避免回放里的旧快照冲掉 GM 发放/已获得的数量。
 				if m, err := mergeInventoryModules(blk2[i].Data, d); err == nil && len(m) > 0 {

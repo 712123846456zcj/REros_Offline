@@ -1,7 +1,10 @@
 package offline
 
 import (
+	"io"
+	"log/slog"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
@@ -75,6 +78,13 @@ func TestMergeLoginModules(t *testing.T) {
 				// 背包模块（#3）走并集合并，保留 GM 发放/已获得的数量，单独校验。
 				continue
 			}
+			if id == 2 {
+				// 档案模块（#2）是旧抓包的教程期账号态，合并时必须保留快照原值（等级/VIP 不被冲回）。
+				if string(mm[id]) != string(lm[id]) {
+					t.Fatalf("%s: 模块 2 被增量覆盖（应保留快照档案）", name)
+				}
+				continue
+			}
 			if string(mm[id]) != string(d) {
 				t.Fatalf("%s: 模块 %d 未被增量替换", name, id)
 			}
@@ -108,6 +118,50 @@ func TestMergeLoginModules(t *testing.T) {
 		again, _ := mergeLoginModules(merged, delta)
 		if string(again) != string(merged) {
 			t.Fatalf("%s: 重复合并结果不一致", name)
+		}
+	}
+}
+
+// TestApplyCharacterDeltaKeepsProfile 校验蜜室解锁/播放增量：
+// 快照档案（VIP17）不被回放里的教程期档案（VIP1）冲掉，且回给客户端的增量里模块 2 也换成快照当前值。
+func TestApplyCharacterDeltaKeepsProfile(t *testing.T) {
+	login, err := os.ReadFile("../../data/replay/login.proto")
+	if err != nil || len(login) == 0 {
+		t.Skip("data/replay/login.proto 缺失，跳过")
+	}
+	delta, err := os.ReadFile("../../data/replay/character_eros_play.proto")
+	if err != nil || len(delta) == 0 {
+		t.Skip("data/replay/character_eros_play.proto 缺失，跳过")
+	}
+	snap, changed := applyStartVip(login)
+	if !changed {
+		t.Fatal("夹具 login.proto 已是 VIP17，测试前提不成立")
+	}
+	s := &Server{loginBody: snap, stateDir: t.TempDir(), log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	body := s.applyCharacterDelta(delta)
+	bm := deltaMods(t, body)
+	sm := loginMods(t, s.loginBody)
+	if string(bm[2]) != string(sm[2]) {
+		t.Fatal("回给客户端的增量模块 2 未换成快照当前档案")
+	}
+	if lv, exp := ProfileVip(s.loginBody); lv != 17 || exp != 624950 {
+		t.Fatalf("快照 VIP 被冲掉: %d/%d", lv, exp)
+	}
+	disk, err := os.ReadFile(filepath.Join(s.stateDir, "login.proto"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lv, _ := ProfileVip(disk); lv != 17 {
+		t.Fatalf("落盘快照 VIP 被冲掉: %d", lv)
+	}
+	// 其余回放模块仍按增量生效（胶片解锁数据不能丢）。
+	dm := deltaMods(t, delta)
+	for id, d := range dm {
+		if id == 2 || id == 3 {
+			continue
+		}
+		if string(sm[id]) != string(d) {
+			t.Fatalf("模块 %d 未按增量并入快照", id)
 		}
 	}
 }

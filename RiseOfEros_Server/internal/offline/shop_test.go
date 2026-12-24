@@ -132,3 +132,189 @@ func TestShopBuyRejectsBadRequests(t *testing.T) {
 		t.Fatalf("empty request status=%d err=%v, want 400", status, err)
 	}
 }
+
+// shopBuyReq 构造 POST /shop/buy 请求：{1: shopId, 2: pageId, 3: commodityId, 4: check, 5: count}。
+func shopBuyReq(shopID, pageID, commodityID, check string, count uint64) []byte {
+	b := pbwire.AppendBytes(nil, 1, []byte(shopID))
+	b = pbwire.AppendBytes(b, 2, []byte(pageID))
+	b = pbwire.AppendBytes(b, 3, []byte(commodityID))
+	if check != "" {
+		b = pbwire.AppendBytes(b, 4, []byte(check))
+	}
+	return pbwire.AppendUvarint(b, 5, count)
+}
+
+// TestShopCommodityGrantItems：普通商品发 #6；礼包类（#6.Kind=="ProductNode"）发 #7 内容列表。
+func TestShopCommodityGrantItems(t *testing.T) {
+	s := shopFixture(t)
+	// 普通商品：#6 == #7[0]，只发一个奖励。
+	page := findShopPageBody(s.partialShopsBody, "Page_VipPage1")
+	if page == nil {
+		t.Fatal("Page_VipPage1 missing")
+	}
+	var normal *shopCommodity
+	for _, c := range parseShopCommodities(page) {
+		if c.ID == "Monthly_C3Gem_1_stamina_can_3" {
+			cc := c
+			normal = &cc
+			break
+		}
+	}
+	if normal == nil {
+		t.Fatal("Monthly_C3Gem_1_stamina_can_3 missing")
+	}
+	if normal.Reward.Kind != "StaminaCan" {
+		t.Fatalf("normal reward kind = %q, want StaminaCan", normal.Reward.Kind)
+	}
+	if got := normal.grantItems(); len(got) != 1 || got[0].ID != "stamina_can_3" || got[0].Count != 1 {
+		t.Fatalf("normal grantItems = %+v", got)
+	}
+	// 礼包商品：Real Lv17 VIP 奖励 = gold×8000000 + stamina_can_3×22 + badge_VipLv_5×1。
+	rewardPage := findShopPageBody(s.partialShopsBody, "Page_Vip_Reward")
+	if rewardPage == nil {
+		t.Fatal("Page_Vip_Reward missing")
+	}
+	var pack *shopCommodity
+	for _, c := range parseShopCommodities(rewardPage) {
+		if c.ID == "Vip_Reward_1_Vip_Reward17" {
+			cc := c
+			pack = &cc
+			break
+		}
+	}
+	if pack == nil {
+		t.Fatal("Vip_Reward_1_Vip_Reward17 missing")
+	}
+	if pack.Reward.Kind != "ProductNode" {
+		t.Fatalf("pack reward kind = %q, want ProductNode", pack.Reward.Kind)
+	}
+	if len(pack.Rewards) != 3 {
+		t.Fatalf("pack content items = %d, want 3", len(pack.Rewards))
+	}
+	want := map[string]uint64{"gold": 8000000, "stamina_can_3": 22, "badge_VipLv_5": 1}
+	got := pack.grantItems()
+	if len(got) != len(want) {
+		t.Fatalf("pack grantItems = %d items, want %d", len(got), len(want))
+	}
+	for _, it := range got {
+		if want[it.ID] != it.Count {
+			t.Fatalf("pack content %s×%d, want ×%d", it.ID, it.Count, want[it.ID])
+		}
+	}
+}
+
+// TestShopBuyProductNodeGrantsContents：买 VIP Lv17 特权奖励（ProductNode 礼包）应发放 #7 的全部内容，
+// 不能再把礼包壳 Vip_Reward17 本身塞进背包。
+func TestShopBuyProductNodeGrantsContents(t *testing.T) {
+	s := shopFixture(t)
+	page := findShopPageBody(s.partialShopsBody, "Page_Vip_Reward")
+	if page == nil {
+		t.Fatal("Page_Vip_Reward missing")
+	}
+	var com *shopCommodity
+	for _, c := range parseShopCommodities(page) {
+		if c.ID == "Vip_Reward_1_Vip_Reward17" {
+			cc := c
+			com = &cc
+			break
+		}
+	}
+	if com == nil {
+		t.Fatal("Vip_Reward_1_Vip_Reward17 missing")
+	}
+	beforeGold := itemCountOf(t, s.loginBody, "gold")
+	beforeStamina := itemCountOf(t, s.loginBody, "stamina_can_3")
+	req := shopBuyReq("Shop_Vip_Information", "Page_Vip_Reward", "Vip_Reward_1_Vip_Reward17", com.Check, 1)
+
+	delta, status, err := s.commitShopBuyLocked(req, 1766600000)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("shop buy status=%d err=%v", status, err)
+	}
+	if got := itemCountOf(t, s.loginBody, "Vip_Reward17"); got != 0 {
+		t.Fatalf("ProductNode shell granted to inventory: %d", got)
+	}
+	if got, want := itemCountOf(t, s.loginBody, "gold"), beforeGold+8000000-com.Cost.Count; got != want {
+		t.Fatalf("gold = %d, want %d", got, want)
+	}
+	if got, want := itemCountOf(t, s.loginBody, "stamina_can_3"), beforeStamina+22; got != want {
+		t.Fatalf("stamina_can_3 = %d, want %d", got, want)
+	}
+	if got := itemCountOf(t, s.loginBody, "badge_VipLv_5"); got != 1 {
+		t.Fatalf("badge_VipLv_5 = %d, want 1", got)
+	}
+	records := gainItemRecords(t, delta)
+	if len(records) != 3 {
+		t.Fatalf("GainItemEvent records = %d, want 3", len(records))
+	}
+	for _, want := range []string{"gold", "stamina_can_3", "badge_VipLv_5"} {
+		if !bytes.Contains(delta, []byte(want)) {
+			t.Fatalf("delta missing reward record for %s", want)
+		}
+	}
+}
+
+// TestShopOutfitBuyGrantsOutfit 外观商店（ShopOutfit / Page_ShopOutfit，13 条商品）：
+// 成本是外观币 outfitcoin（Kind Outfitcoin），奖励是 Outfit 类物品（如 Lynn_7_outfit1）。
+func TestShopOutfitBuyGrantsOutfit(t *testing.T) {
+	s := shopFixture(t)
+	page := findShopPageBody(s.partialShopsBody, "Page_ShopOutfit")
+	if page == nil {
+		t.Fatal("Page_ShopOutfit missing")
+	}
+	coms := parseShopCommodities(page)
+	if len(coms) != 12 {
+		t.Fatalf("Page_ShopOutfit commodities = %d, want 12", len(coms))
+	}
+	var com *shopCommodity
+	for _, c := range coms {
+		if c.ID == "ShopOutfit_Lynn_7_outfit1" {
+			cc := c
+			com = &cc
+			break
+		}
+	}
+	if com == nil {
+		t.Fatal("ShopOutfit_Lynn_7_outfit1 missing")
+	}
+	if com.Cost.ID != "outfitcoin" || com.Cost.Kind != "Outfitcoin" || com.Cost.Count != 7 {
+		t.Fatalf("cost = %+v, want outfitcoin/Outfitcoin/7", com.Cost)
+	}
+	if com.Reward.ID != "Lynn_7_outfit1" || com.Reward.Kind != "Outfit" || com.Reward.Count != 1 {
+		t.Fatalf("reward = %+v, want Lynn_7_outfit1/Outfit/1", com.Reward)
+	}
+
+	login, _, err := GiveItem(s.loginBody, "outfitcoin", "Outfitcoin", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.loginBody = login
+	beforeCoin := itemCountOf(t, s.loginBody, "outfitcoin")
+	beforeOutfit := itemCountOf(t, s.loginBody, "Lynn_7_outfit1")
+
+	req := shopBuyReq("ShopOutfit", "Page_ShopOutfit", com.ID, com.Check, 1)
+	delta, status, err := s.commitShopBuyLocked(req, 1766600000)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("shop buy status=%d err=%v", status, err)
+	}
+	if got, want := itemCountOf(t, s.loginBody, "outfitcoin"), beforeCoin-7; got != want {
+		t.Fatalf("outfitcoin = %d, want %d", got, want)
+	}
+	if got, want := itemCountOf(t, s.loginBody, "Lynn_7_outfit1"), beforeOutfit+1; got != want {
+		t.Fatalf("Lynn_7_outfit1 = %d, want %d", got, want)
+	}
+	records := gainItemRecords(t, delta)
+	if len(records) != 1 || !bytes.Contains(records[0], []byte("Lynn_7_outfit1")) {
+		t.Fatalf("GainItemEvent records = %d, want 1 record for Lynn_7_outfit1", len(records))
+	}
+
+	// 外观币不足：20-7=13，再买一次 7 后剩 6，第三次要 409 Conflict。
+	if _, status, err := s.commitShopBuyLocked(req, 1766600000); err != nil || status != http.StatusOK {
+		t.Fatalf("buy #2 status=%d err=%v", status, err)
+	}
+	if got := itemCountOf(t, s.loginBody, "outfitcoin"); got != 6 {
+		t.Fatalf("outfitcoin after 2 buys = %d, want 6", got)
+	}
+	if _, status, err := s.commitShopBuyLocked(req, 1766600000); err == nil || status != http.StatusConflict {
+		t.Fatalf("buy with insufficient outfitcoin status=%d err=%v, want 409", status, err)
+	}
+}
