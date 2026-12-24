@@ -74,6 +74,31 @@ func (a *App) Run(ctx context.Context) error {
 			} else {
 				a.log.Info("gm item table loaded", "rows", len(off.Items()))
 			}
+			if xerr := off.LoadExchangeTable(filepath.Join(a.cfg.DataDir, "tables", "item_exchange.csv")); xerr != nil {
+				a.log.Warn("exchange table not loaded", "err", xerr)
+			} else {
+				a.log.Info("exchange table loaded", "rows", len(off.ExchangeRows()))
+			}
+			if lerr := off.LoadPlayerLevels(filepath.Join(a.cfg.DataDir, "tables", "player_levels.csv")); lerr != nil {
+				a.log.Warn("player level table not loaded", "err", lerr)
+			} else {
+				a.log.Info("player level table loaded")
+			}
+			if eerr := off.LoadStageExp(filepath.Join(a.cfg.DataDir, "tables", "stage_exp.csv")); eerr != nil {
+				a.log.Warn("stage exp table not loaded", "err", eerr)
+			} else {
+				a.log.Info("stage exp table loaded", "rows", off.StageExpCount())
+			}
+			if serr := off.LoadBattleSuitExp(filepath.Join(a.cfg.DataDir, "tables", "battle_suit_exp_to_level.csv"), filepath.Join(a.cfg.DataDir, "tables", "battle_suit_exp_items.csv")); serr != nil {
+				a.log.Warn("battle suit exp table not loaded", "err", serr)
+			} else {
+				a.log.Info("battle suit exp table loaded", "levels", off.BattleSuitExpRows())
+			}
+			if qerr := off.LoadEquipmentTables(filepath.Join(a.cfg.DataDir, "tables")); qerr != nil {
+				a.log.Warn("equipment table not loaded", "err", qerr)
+			} else {
+				a.log.Info("equipment table loaded", "rows", off.EquipmentRows())
+			}
 			apiSrv = &http.Server{Handler: off.Handler(), TLSConfig: tlsCfg}
 			go func() {
 				a.log.Info("offline api listening", "addr", apiLn.Addr().String())

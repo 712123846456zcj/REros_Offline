@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -74,6 +76,7 @@ func (s *Server) GMHandler() http.Handler {
 	})
 	mux.HandleFunc("/api/items", s.gmItems)
 	mux.HandleFunc("/api/types", s.gmTypes)
+	mux.HandleFunc("/api/kinds", s.gmKinds)
 	mux.HandleFunc("/api/inventory", s.gmInventory)
 	mux.HandleFunc("/api/give", s.gmGive)
 	mux.HandleFunc("/api/mails", s.gmMails)
@@ -87,7 +90,7 @@ func (s *Server) gmItems(w http.ResponseWriter, r *http.Request) {
 	kind := r.URL.Query().Get("kind")
 	typ := r.URL.Query().Get("type")
 	limit := 200
-	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 2000 {
+	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 5000 {
 		limit = n
 	}
 	s.mu.Lock()
@@ -129,6 +132,26 @@ func (s *Server) gmTypes(w http.ResponseWriter, r *http.Request) {
 	writeJSONObj(w, map[string]any{"types": types})
 }
 
+func (s *Server) gmKinds(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	items := s.items
+	s.mu.Unlock()
+	counts := map[string]int{}
+	for _, it := range items {
+		counts[it.Kind]++
+	}
+	type kv struct {
+		Kind  string `json:"kind"`
+		Count int    `json:"count"`
+	}
+	var out []kv
+	for k, v := range counts {
+		out = append(out, kv{k, v})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Kind < out[j].Kind })
+	writeJSONObj(w, map[string]any{"kinds": out, "table_size": len(items)})
+}
+
 func (s *Server) gmInventory(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	login := s.loginBody
@@ -168,15 +191,28 @@ func (s *Server) gmGive(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	newLogin, item, err := GiveItem(s.loginBody, req.ID, req.Type, req.Count)
+	if err == nil {
+		// 任何物品变动都可能影响某张池子的 #9（保底货币）/ #11（抽卡货币）余额，以及各 unit 的 #4 Affordable。
+		if newLogin, err = syncAllPoolBalances(newLogin); err == nil {
+			newLogin, err = s.refreshGachaAffordable(newLogin)
+		}
+		if err == nil {
+			if synced, changed, eerr := s.syncErosUnlocks(newLogin); eerr == nil && changed {
+				newLogin = synced
+			}
+		}
+	}
 	if err != nil {
 		s.mu.Unlock()
 		writeErr(w, err)
 		return
 	}
-	s.loginBody = newLogin
-	cur := s.loginBody
+	err = s.writeLoginStateLocked(newLogin)
 	s.mu.Unlock()
-	s.saveLoginState(cur)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	s.log.Info("gm give", "id", req.ID, "delta", req.Count, "count", item.Count)
 	writeJSONObj(w, map[string]any{"ok": true, "item": item})
 }
@@ -233,10 +269,12 @@ func (s *Server) gmAddMail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	s.loginBody = newLogin
-	cur := s.loginBody
+	err = s.writeLoginStateLocked(newLogin)
 	s.mu.Unlock()
-	s.saveLoginState(cur)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	s.log.Info("gm mail", "id", m.ID, "title", m.Title, "items", len(m.Items))
 	writeJSONObj(w, map[string]any{"ok": true, "mail": m})
 }
@@ -261,14 +299,31 @@ func (s *Server) gmStorage(w http.ResponseWriter, r *http.Request) {
 	writeJSONObj(w, map[string]any{"entries": entries})
 }
 
-func (s *Server) saveLoginState(b []byte) {
+// writeLoginStateLocked replaces the snapshot only after it has been written successfully.
+func (s *Server) writeLoginStateLocked(b []byte) error {
 	if err := os.MkdirAll(s.stateDir, 0o755); err != nil {
-		s.log.Warn("save login state mkdir failed", "err", err)
-		return
+		return err
 	}
-	if err := os.WriteFile(s.stateDir+"/login.proto", b, 0o644); err != nil {
-		s.log.Warn("save login state failed", "err", err)
+	f, err := os.CreateTemp(s.stateDir, ".login-*.tmp")
+	if err != nil {
+		return err
 	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(f.Name(), filepath.Join(s.stateDir, "login.proto")); err != nil {
+		return err
+	}
+	s.loginBody = b
+	return nil
 }
 
 func writeJSONObj(w http.ResponseWriter, v any) {
@@ -291,112 +346,273 @@ const gmPage = `<!doctype html>
 <meta charset="utf-8">
 <title>Rise of Eros 离线服 GM</title>
 <style>
-  body{font-family:system-ui,"Microsoft YaHei",sans-serif;margin:0;background:#14161c;color:#e6e6e6}
-  header{padding:12px 18px;background:#1e2230;border-bottom:1px solid #2c3244}
-  h1{font-size:16px;margin:0}
-  main{display:grid;grid-template-columns:1fr 420px;gap:14px;padding:14px}
-  section{background:#1b1f2a;border:1px solid #2c3244;border-radius:8px;padding:12px}
-  h2{font-size:14px;margin:0 0 8px}
-  input,select,textarea,button{background:#232838;color:#e6e6e6;border:1px solid #39405a;border-radius:4px;padding:5px 7px;font-size:13px}
-  button{cursor:pointer;background:#2d4a7a}
-  button:hover{background:#3a5f9c}
-  table{border-collapse:collapse;width:100%;font-size:12px}
-  td,th{border-bottom:1px solid #2c3244;padding:3px 5px;text-align:left}
-  .muted{color:#8892a6}
-  .row{display:flex;gap:6px;align-items:center;margin-bottom:6px;flex-wrap:wrap}
-  #items td.id{font-family:Consolas,monospace;font-size:11px}
-  pre{white-space:pre-wrap;word-break:break-all;font-size:12px;max-height:220px;overflow:auto}
+  :root{--bg:#f7efe2;--panel:#fffaf1;--line:#ead9bd;--ink:#3d2e22;--muted:#9a866b;--accent:#c05621;--accent2:#e08a3c;--chip:#f3e4cc;--chipon:#fbd7ad}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,"Microsoft YaHei",sans-serif;background:radial-gradient(1200px 600px at 10% -10%,#fdf3df,#f6ecdc 60%,#f2e4cf);color:var(--ink);min-height:100vh}
+  header{display:flex;align-items:center;gap:14px;padding:13px 22px;background:linear-gradient(90deg,#f9e6c8,#fdf5e6);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+  header h1{font-size:17px;margin:0;letter-spacing:.5px;color:#6b3410}
+  header .pill{margin-left:auto;font-size:12px;color:var(--muted)}
+  nav{display:flex;flex-wrap:wrap;gap:8px;padding:12px 22px 0}
+  nav button{background:#fdf6ea;border:1px solid var(--line);color:var(--ink);border-radius:999px;padding:7px 16px;font-size:13px;cursor:pointer}
+  nav button:hover{border-color:var(--accent2)}
+  nav button.on{background:var(--accent);border-color:var(--accent);color:#fff8ef;box-shadow:0 4px 12px rgba(192,86,33,.25)}
+  main{padding:16px 22px 50px;max-width:1340px}
+  .panel{display:none}
+  .panel.on{display:block}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:0 2px 10px rgba(120,80,40,.06)}
+  section+section{margin-top:14px}
+  h2{font-size:14px;margin:0 0 10px;color:#8a4b1f}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  input,select,textarea,button{font-family:inherit;font-size:13px;color:var(--ink);background:#fffdf8;border:1px solid var(--line);border-radius:8px;padding:6px 9px}
+  input:focus,select:focus,textarea:focus{outline:2px solid #f0c88f;border-color:var(--accent2)}
+  button{cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff8ef}
+  button.primary:hover{background:#a84a1c}
+  button.ghost{background:#fdf6ea}
+  button.ghost:hover{border-color:var(--accent2)}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+  .chip{background:var(--chip);border:1px solid var(--line);border-radius:999px;padding:4px 12px;font-size:12px;cursor:pointer;user-select:none}
+  .chip:hover{border-color:var(--accent2)}
+  .chip.on{background:var(--chipon);border-color:var(--accent2);color:#7a3c12;font-weight:600}
+  .wrap{max-height:62vh;overflow:auto;border:1px solid var(--line);border-radius:10px;background:#fffdf8}
+  table{border-collapse:separate;border-spacing:0;width:100%;font-size:12.5px}
+  th{position:sticky;top:0;background:#f9edd8;text-align:left;padding:8px 9px;color:#7a3c12;border-bottom:1px solid var(--line);z-index:1;font-weight:600}
+  td{padding:6px 9px;border-bottom:1px solid #f1e4cd;vertical-align:middle}
+  tr:hover td{background:#fff6e8}
+  td.mono{font-family:Consolas,monospace;font-size:11.5px;color:#6b5540}
+  .muted{color:var(--muted);font-size:12px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px}
+  .card{background:#fffdf8;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+  .card b{font-size:13px;word-break:break-all}
+  .card .sub{color:var(--muted);font-size:12px;margin-top:4px}
+  pre{margin:0;white-space:pre-wrap;word-break:break-all;font-size:12px;max-height:60vh;overflow:auto;background:#fffdf8;border:1px solid var(--line);border-radius:8px;padding:10px;line-height:1.5}
+  .att{display:inline-block;background:var(--chip);border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:12px;margin-right:6px}
+  .toast{position:fixed;right:22px;bottom:22px;background:#3d2e22;color:#fff6e6;padding:10px 16px;border-radius:10px;font-size:13px;opacity:0;transition:.2s;pointer-events:none;z-index:9}
+  .toast.on{opacity:1}
+  .pg{min-width:46px;height:30px;padding:0 6px;text-align:center;font-variant-numeric:tabular-nums;background:#fdf6ea;border:1px solid var(--line);border-radius:8px;font-size:13px}
+  .pg:hover:not(:disabled){border-color:var(--accent2)}
+  .pg.on{background:var(--accent);border-color:var(--accent);color:#fff8ef}
+  .pg:disabled{opacity:.35;cursor:default}
+  .pg.dots{display:inline-flex;align-items:center;justify-content:center;border:none;background:none;min-width:22px;cursor:default;color:var(--muted)}
 </style>
 </head>
 <body>
-<header><h1>Rise of Eros 离线服 GM 工具</h1></header>
+<header><h1>Rise of Eros · 离线服 GM</h1><span class="pill" id="headstat"></span></header>
+<nav>
+  <button class="on" data-tab="items" onclick="tab('items',this)">物品库 · 发放</button>
+  <button data-tab="inv" onclick="tab('inv',this)">背包</button>
+  <button data-tab="mail" onclick="tab('mail',this)">发邮件</button>
+  <button data-tab="mails" onclick="tab('mails',this)">邮箱</button>
+  <button data-tab="storage" onclick="tab('storage',this)">存档</button>
+</nav>
 <main>
-<div>
-  <section>
-    <h2>物品表 / 发放物品</h2>
-    <div class="row">
-      <input id="q" placeholder="搜 id 或名称（如 金币 / gem / ticket）" style="width:260px">
-      <select id="kind"><option value="">全部 kind</option><option>item</option><option>suit</option><option>equip</option><option>artifact</option><option>character</option></select>
-      <button onclick="search(1)">搜索</button>
-      <span id="cnt" class="muted"></span>
-    </div>
-    <table id="items"><thead><tr><th>id</th><th>kind</th><th>type</th><th>稀有</th><th>名称(简)</th><th>数量</th><th></th></tr></thead><tbody></tbody></table>
-  </section>
-  <section style="margin-top:12px">
-    <h2>当前背包（/login 快照）</h2>
-    <div id="inv" class="muted">加载中…</div>
-  </section>
-</div>
-<div>
-  <section>
-    <h2>发邮件</h2>
-    <div class="row"><input id="mtitle" placeholder="标题" style="flex:1"></div>
-    <div class="row"><textarea id="mbody" rows="4" placeholder="正文" style="flex:1"></textarea></div>
-    <div class="row"><input id="mexp" type="number" value="30" style="width:80px"> <span class="muted">过期天数</span></div>
-    <div id="mattach"></div>
-    <div class="row">
-      <input id="aitem" placeholder="附件物品 id" style="width:200px">
-      <input id="acnt" type="number" value="1" style="width:70px">
-      <button onclick="addAttach()">添加附件</button>
-    </div>
-    <button onclick="sendMail()">发送邮件</button>
-    <div id="mres" class="muted"></div>
-  </section>
-  <section style="margin-top:12px">
-    <h2>邮箱列表</h2>
-    <div id="mails" class="muted">加载中…</div>
-  </section>
-  <section style="margin-top:12px">
-    <h2>存档 storage</h2>
-    <pre id="storage"></pre>
-  </section>
-</div>
+  <div class="panel on" id="p-items">
+    <section>
+      <h2>搜索物品</h2>
+      <div class="row">
+        <input id="q" placeholder="搜 id / 名称 / type…（回车搜索）" style="width:340px" onkeydown="if(event.key==='Enter')search()">
+        <button class="primary" onclick="search()">搜索</button>
+        <span id="cnt" class="muted"></span>
+      </div>
+      <div class="chips" id="kinds"></div>
+      <div class="wrap"><table id="items"><thead><tr><th>id</th><th>类型</th><th>type</th><th>稀有</th><th>名称</th><th style="width:82px">数量</th><th style="width:70px"></th></tr></thead><tbody></tbody></table></div>
+      <div class="row" id="pager" style="margin-top:10px"></div>
+    </section>
+    <section>
+      <h2>直接发放（表里没有的 id 也能填）</h2>
+      <div class="row">
+        <input id="gid" placeholder="物品 id" style="width:260px">
+        <input id="gtype" placeholder="type（可留空按表推断）" style="width:220px">
+        <input id="gcnt" type="number" value="1" min="1" style="width:82px">
+        <button class="primary" onclick="giveRaw()">发放</button>
+      </div>
+    </section>
+  </div>
+
+  <div class="panel" id="p-inv">
+    <section>
+      <h2>当前背包（/login 快照）</h2>
+      <div class="row" style="margin-bottom:10px"><button class="ghost" onclick="loadInv()">刷新</button><span id="invsum" class="muted"></span></div>
+      <div class="grid" id="inv"></div>
+    </section>
+  </div>
+
+  <div class="panel" id="p-mail">
+    <section>
+      <h2>写一封邮件</h2>
+      <div class="row" style="margin-bottom:8px"><input id="mtitle" placeholder="标题" style="flex:1"></div>
+      <div class="row" style="margin-bottom:8px"><textarea id="mbody" rows="4" placeholder="正文" style="flex:1"></textarea></div>
+      <div class="row" style="margin-bottom:8px"><input id="mexp" type="number" value="30" style="width:86px"><span class="muted">过期天数</span></div>
+      <div class="row" style="margin-bottom:8px"><span class="muted">附件：</span><span id="mattach"></span></div>
+      <div class="row" style="margin-bottom:10px">
+        <input id="aitem" placeholder="附件物品 id" style="width:240px">
+        <input id="acnt" type="number" value="1" min="1" style="width:82px">
+        <button class="ghost" onclick="addAttach()">添加附件</button>
+      </div>
+      <button class="primary" onclick="sendMail()">发送邮件</button>
+    </section>
+  </div>
+
+  <div class="panel" id="p-mails">
+    <section>
+      <h2>邮箱列表</h2>
+      <div class="row" style="margin-bottom:10px"><button class="ghost" onclick="loadMails()">刷新</button></div>
+      <div id="mails" class="muted">加载中…</div>
+    </section>
+  </div>
+
+  <div class="panel" id="p-storage">
+    <section>
+      <h2>存档 storage</h2>
+      <div class="row" style="margin-bottom:10px"><button class="ghost" onclick="loadStorage()">刷新</button></div>
+      <pre id="storage"></pre>
+    </section>
+  </div>
 </main>
+<div class="toast" id="toast"></div>
 <script>
-let attach = [];
-function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]))}
-async function search(n){
-  const q=document.getElementById("q").value, kind=document.getElementById("kind").value;
-  const r=await fetch("/api/items?q="+encodeURIComponent(q)+"&kind="+encodeURIComponent(kind)+"&limit=300");
-  const j=await r.json();
-  document.getElementById("cnt").textContent="匹配 "+j.total+" / 表 "+j.table_size;
-  const tb=document.querySelector("#items tbody"); tb.innerHTML="";
-  for(const it of (j.items||[])){
-    const tr=document.createElement("tr");
-    tr.innerHTML="<td class=id>"+esc(it.id)+"</td><td>"+esc(it.kind)+"</td><td>"+esc(it.type)+"</td><td>"+esc(it.rarity)+"</td><td>"+esc(it.name_zh||it.name_en||it.name_tw)+"</td>"+
-      "<td><input type=number value=1 style='width:70px' id='c_"+btoa(it.id).replace(/=/g,"")+"'></td>"+
-      "<td><button onclick='give(\""+esc(it.id)+"\",\""+esc(it.type)+"\",this)'>给予</button></td>";
+var all=[],page=1,curKind='',attach=[];
+var KIND_ZH={item:'道具',equip:'装备',suit:'服装',artifact:'神器',character:'角色'};
+var PAGE=200;
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]})}
+function toast(msg){var t=document.getElementById('toast');t.textContent=msg;t.classList.add('on');clearTimeout(window.__tt);window.__tt=setTimeout(function(){t.classList.remove('on')},2400)}
+function tab(name,btn){
+  document.querySelectorAll('nav button').forEach(function(b){b.classList.toggle('on',b===btn)});
+  document.querySelectorAll('.panel').forEach(function(p){p.classList.toggle('on',p.id==='p-'+name)});
+  if(name==='inv')loadInv();
+  if(name==='mails')loadMails();
+  if(name==='storage')loadStorage();
+}
+async function loadKinds(){
+  var r=await fetch('/api/kinds'); var j=await r.json();
+  var box=document.getElementById('kinds'); box.innerHTML='';
+  var allBtn=document.createElement('span'); allBtn.className='chip on'; allBtn.textContent='全部（'+(j.table_size||0)+'）';
+  allBtn.onclick=function(){curKind='';paintChips();search()}; box.appendChild(allBtn);
+  for(var i=0;i<(j.kinds||[]).length;i++){
+    var k=j.kinds[i];
+    var c=document.createElement('span'); c.className='chip'; c.dataset.kind=k.kind;
+    c.textContent=(KIND_ZH[k.kind]||k.kind)+'（'+k.count+'）';
+    c.onclick=function(){curKind=this.dataset.kind;paintChips();search()};
+    box.appendChild(c);
+  }
+  document.getElementById('headstat').textContent='物品表 '+j.table_size+' 条 · '+(j.kinds||[]).length+' 个分类';
+}
+function paintChips(){
+  document.querySelectorAll('#kinds .chip').forEach(function(c){c.classList.toggle('on',(c.dataset.kind||'')===curKind)});
+}
+function pageList(cur,n){
+  if(n<=7){var a=[];for(var i=1;i<=n;i++)a.push(i);return a}
+  var s={}; s[1]=1; s[2]=1; s[3]=1; s[n-2]=1; s[n-1]=1; s[n]=1;
+  if(cur>=1&&cur<=n)s[cur]=1;
+  if(cur-1>=1)s[cur-1]=1; if(cur+1<=n)s[cur+1]=1;
+  var ks=Object.keys(s).map(Number).sort(function(a,b){return a-b});
+  var out=[];
+  for(var i=0;i<ks.length;i++){ if(i&&ks[i]-ks[i-1]>1)out.push('…'); out.push(ks[i]); }
+  return out;
+}
+function paintPager(n){
+  var box=document.getElementById('pager'); box.innerHTML='';
+  if(n<=1)return;
+  function btn(txt,p,dis,on){
+    var b=document.createElement('button');
+    b.className='pg'+(on?' on':''); b.textContent=txt;
+    if(dis)b.disabled=true; else b.onclick=function(){goPage(p)};
+    box.appendChild(b);
+  }
+  btn('上',page-1,page<=1,false);
+  var it=pageList(page,n);
+  for(var i=0;i<it.length;i++){
+    if(it[i]==='…'){var sp=document.createElement('span');sp.className='pg dots';sp.textContent='…';box.appendChild(sp);}
+    else btn(String(it[i]),it[i],false,it[i]===page);
+  }
+  btn('下',page+1,page>=n,false);
+}
+function goPage(p){
+  var n=Math.max(1,Math.ceil(all.length/PAGE));
+  page=Math.min(n,Math.max(1,p)); render();
+  var w=document.querySelector('#p-items .wrap'); if(w)w.scrollTop=0;
+}
+function render(){
+  var tb=document.querySelector('#items tbody'); tb.innerHTML='';
+  var pages=Math.max(1,Math.ceil(all.length/PAGE));
+  if(page>pages)page=pages;
+  var from=(page-1)*PAGE, slice=all.slice(from,from+PAGE);
+  for(var i=0;i<slice.length;i++){
+    var it=slice[i];
+    var tr=document.createElement('tr');
+    tr.innerHTML='<td class="mono">'+esc(it.id)+'</td><td>'+esc(KIND_ZH[it.kind]||it.kind)+'</td><td>'+esc(it.type)+'</td><td>'+esc(it.rarity)+'</td><td>'+esc(it.name_zh||it.name_tw||it.name_en||'')+'</td><td><input type="number" value="1" min="1" style="width:70px"></td><td></td>';
+    var btn=document.createElement('button'); btn.className='primary'; btn.textContent='给予';
+    (function(row,item){btn.onclick=function(){give(item.id,item.type,row.querySelector('input').value)}})(tr,it);
+    tr.lastChild.appendChild(btn);
     tb.appendChild(tr);
   }
+  paintPager(pages);
+  document.getElementById('cnt').textContent='匹配 '+all.length+' 条 · 第 '+page+' / '+pages+' 页';
 }
-async function give(id,type,btn){
-  const tr=btn.closest("tr"); const c=tr.querySelector("input").value;
-  const r=await fetch("/api/give",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:id,type:type,count:parseInt(c)})});
-  const j=await r.json(); alert(j.ok?("已发放 "+id+" → 总数 "+j.item.count):("失败: "+j.error)); if(j.ok) loadInv();
+async function search(){
+  var q=document.getElementById('q').value.trim();
+  document.getElementById('cnt').textContent='加载中…';
+  var r=await fetch('/api/items?q='+encodeURIComponent(q)+'&kind='+encodeURIComponent(curKind)+'&limit=5000');
+  var j=await r.json();
+  all=j.items||[]; page=1; render();
+}
+async function give(id,type,cnt){
+  var r=await fetch('/api/give',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id,type:type,count:parseInt(cnt||'1')})});
+  var j=await r.json();
+  if(j.ok){toast('已发放 '+id+' → 总数 '+j.item.count);loadInv()}else{toast('失败: '+j.error)}
+}
+async function giveRaw(){
+  var id=document.getElementById('gid').value.trim();
+  var type=document.getElementById('gtype').value.trim();
+  var cnt=parseInt(document.getElementById('gcnt').value||'1');
+  if(!id){toast('请先填物品 id');return}
+  var r=await fetch('/api/give',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id,type:type,count:cnt})});
+  var j=await r.json();
+  if(j.ok){toast('已发放 '+id+' → 总数 '+j.item.count);loadInv()}else{toast('失败: '+j.error)}
 }
 function addAttach(){
-  const id=document.getElementById("aitem").value.trim(); const c=parseInt(document.getElementById("acnt").value||"1");
-  if(!id) return; attach.push({id:id,count:c}); document.getElementById("aitem").value=""; renderAttach();
+  var id=document.getElementById('aitem').value.trim(); var c=parseInt(document.getElementById('acnt').value||'1');
+  if(!id)return; attach.push({id:id,count:c}); document.getElementById('aitem').value=''; renderAttach();
 }
-function renderAttach(){document.getElementById("mattach").textContent="附件: "+attach.map(a=>a.id+" x"+a.count).join(", ")}
+function renderAttach(){
+  var box=document.getElementById('mattach');
+  if(!attach.length){box.innerHTML='<span class="muted">（无）</span>';return}
+  box.innerHTML=attach.map(function(a){return '<span class="att">'+esc(a.id)+' × '+a.count+'</span>'}).join('');
+}
 async function sendMail(){
-  const r=await fetch("/api/mail",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:document.getElementById("mtitle").value,body:document.getElementById("mbody").value,expire_days:parseInt(document.getElementById("mexp").value),items:attach})});
-  const j=await r.json(); document.getElementById("mres").textContent=j.ok?("已发送，邮件 id "+j.mail.id):("失败: "+j.error);
-  if(j.ok){attach=[];renderAttach();loadMails()}
+  var r=await fetch('/api/mail',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:document.getElementById('mtitle').value,body:document.getElementById('mbody').value,expire_days:parseInt(document.getElementById('mexp').value),items:attach})});
+  var j=await r.json();
+  if(j.ok){toast('已发送，邮件 id '+j.mail.id);attach=[];renderAttach();loadMails()}else{toast('失败: '+j.error)}
 }
 async function loadInv(){
-  const r=await fetch("/api/inventory"); const j=await r.json();
-  document.getElementById("inv").innerHTML=(j.items||[]).map(i=>"<div>"+esc(i.id)+" <span class=muted>"+esc(i.type)+"</span> × "+i.count+"</div>").join("");
+  var r=await fetch('/api/inventory'); var j=await r.json();
+  var items=j.items||[];
+  document.getElementById('invsum').textContent=items.length+' 种物品';
+  var box=document.getElementById('inv'); box.innerHTML='';
+  if(!items.length){box.innerHTML='<div class="muted">背包为空</div>';return}
+  items.slice().sort(function(a,b){return (b.count||0)-(a.count||0)}).forEach(function(i){
+    var d=document.createElement('div'); d.className='card';
+    d.innerHTML='<b>'+esc(i.id)+'</b><div class="sub">type '+esc(i.type)+' × '+esc(i.count)+'</div>';
+    box.appendChild(d);
+  });
 }
 async function loadMails(){
-  const r=await fetch("/api/mails"); const j=await r.json();
-  document.getElementById("mails").innerHTML=(j.mails||[]).slice(0,20).map(m=>"<div><b>"+esc(m.title)+"</b> <span class=muted>"+esc(m.id)+"</span><br><span class=muted>"+esc((m.items||[]).map(i=>i.id+"×"+i.count).join(", "))+"</span></div>").join("");
+  var r=await fetch('/api/mails'); var j=await r.json();
+  var box=document.getElementById('mails'); box.innerHTML='';
+  var ms=(j.mails||[]).slice(0,30);
+  if(!ms.length){box.innerHTML='<div class="muted">邮箱为空</div>';return}
+  ms.forEach(function(m){
+    var d=document.createElement('div'); d.className='card'; d.style.marginBottom='8px';
+    var at=(m.items||[]).map(function(i){return '<span class="att">'+esc(i.id)+' × '+i.count+'</span>'}).join('');
+    d.innerHTML='<b>'+esc(m.title)+'</b> <span class="muted">'+esc(m.id)+'</span><div class="sub">'+(at||'<span class="muted">无附件</span>')+'</div>';
+    box.appendChild(d);
+  });
 }
 async function loadStorage(){
-  const r=await fetch("/api/storage"); const j=await r.json();
-  document.getElementById("storage").textContent=(j.entries||[]).map(e=>e.key+" = "+e.value).join("\n");
+  var r=await fetch('/api/storage'); var j=await r.json();
+  document.getElementById('storage').textContent=(j.entries||[]).map(function(e){return e.key+' = '+e.value}).join('\n');
 }
-search(1); loadInv(); loadMails(); loadStorage();
+renderAttach(); loadKinds().then(function(){search()}); loadInv();
 </script>
 </body>
 </html>

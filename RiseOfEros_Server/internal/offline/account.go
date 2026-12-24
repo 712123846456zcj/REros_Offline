@@ -93,8 +93,12 @@ func appendField(out []byte, f pbwire.Field) []byte {
 	switch f.Wire {
 	case 0:
 		return pbwire.AppendUvarint(out, f.Num, f.Var)
+	case 1:
+		return pbwire.AppendFixed64(out, f.Num, f.Fixed)
 	case 2:
 		return pbwire.AppendBytes(out, f.Num, f.Data)
+	case 5:
+		return pbwire.AppendFixed32(out, f.Num, f.Fixed)
 	}
 	return out
 }

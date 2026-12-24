@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -30,10 +32,19 @@ type Server struct {
 	stateDir string
 
 	mu           sync.Mutex
-	storageState []byte // 合并后的玩家存储（storage 消息：repeated key/value）
-	cleared      bool   // 是否已提交过 1-1 战斗结果（PATCH /stage/{id}）
-	cleared102   bool   // 是否已提交过 1-2 战斗结果（PATCH /stage/MainStageEasy0102）
-	gachaCount   int    // /gacha/play 调用次数（决定回放第几发的响应）
+	storageState []byte                  // 合并后的玩家存储（storage 消息：repeated key/value）
+	cleared      bool                    // 是否已提交过 1-1 战斗结果（PATCH /stage/{id}）
+	cleared103   bool                    // E28: 收到符合已观察形态的 1-3 结算请求
+	cleared102   bool                    // 是否已提交过 1-2 战斗结果（PATCH /stage/MainStageEasy0102）
+	signedIn     bool                    // 是否已调用过 /sign_in/sign（E26）
+	gachaCount   int                     // /gacha/play 调用次数（决定回放第几发的响应）
+	stageStars   map[string]int          // stageId → 已结算星数（进度，落 progress.json.stages）
+	stageRewards map[string]*stageReward // /login 顶层 #3 关卡奖励表（客户端「固定奖励」面板同源）
+
+	equipment        map[string]*EquipmentRow         // 装备静态表（equipment.csv）
+	equipmentStats   map[string]*equipmentStatRow     // 装备词条区间（equipment_stat.csv）
+	equipmentSubPool map[string][]equipmentStatWeight // 副词条池（equipment_stat_pool.csv）
+	rev              uint64                           // 合成/改写 delta 响应尾部的修订号（field4），必须高于客户端当前值
 
 	loginBody              []byte            // 已把 #1 字段替换为本地签发 jwt 的 /login 响应
 	battleStatusBody       []byte            // GET /battle_status 响应（空 protobuf）
@@ -53,6 +64,12 @@ type Server struct {
 	gachaProbBody          []byte            // GET /gacha/probability/* 响应（E23）
 	playerCountsBody       []byte            // POST /player/counts 响应（E23）
 	missionRewardBody      []byte            // POST /player/mission/reward 响应（E23）
+	characterUnlockBody    []byte            // POST /player/character/{char}/film/{film}/eros/unlock 响应（E25）
+	characterErosPlayBody  []byte            // POST /player/character/{char}/film/{film}/eros/play 响应（E25）
+	partialSignInBody      []byte            // GET /player/partial?proj=sign_ins 响应（未签到，E26）
+	partialSignInAfterBody []byte            // GET /player/partial?proj=sign_ins 响应（已签到，E26）
+	partialShopsBody       []byte            // GET /player/partial?proj=shops 响应（E26）
+	signInBody             []byte            // POST /sign_in/sign 响应（E26）
 	storageBody            []byte
 	timeBody               []byte
 	infoJSON               []byte
@@ -60,7 +77,13 @@ type Server struct {
 	sdkLoginJSON           []byte
 	sdkPlayerJSON          []byte
 	productsJSON           []byte
-	items                  []ItemRow // GM 物品表（data/tables/items.csv）
+	newsJSON               []byte
+	items                  []ItemRow         // GM 物品表（data/tables/items.csv）
+	exchange               []ExchangeRow     // 货币兑换表（data/tables/item_exchange.csv）
+	playerLevels           []PlayerLevelRow  // 玩家等级表（data/tables/player_levels.csv）
+	stageExp               map[string]uint64 // 关卡通关经验（data/tables/stage_exp.csv）
+	suitTotals             []uint64          // 战装等级累计经验阈值（battle_suit_exp_to_level.csv）
+	suitItemExp            map[string]uint64 // 战装经验道具 → 经验（battle_suit_exp_items.csv）
 }
 
 // New 从 dataDir/replay 载入回放数据。
@@ -102,6 +125,12 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	s.gachaProbBody = read("gacha_probability_resident.proto")
 	s.playerCountsBody = read("player_counts.proto")
 	s.missionRewardBody = read("mission_reward.proto")
+	s.characterUnlockBody = read("character_unlock.proto")
+	s.characterErosPlayBody = read("character_eros_play.proto")
+	s.partialSignInBody = read("player_partial_sign_in.proto")
+	s.partialSignInAfterBody = read("player_partial_sign_in_after.proto")
+	s.partialShopsBody = read("player_partial_shops.proto")
+	s.signInBody = read("sign_in.proto")
 	s.storageBody = read("storage.proto")
 	s.timeBody = read("time.proto")
 	s.infoJSON = read("info.json")
@@ -109,6 +138,7 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	s.sdkLoginJSON = read("sdk_login.json")
 	s.sdkPlayerJSON = read("sdk_player.json")
 	s.productsJSON = read("products.json")
+	s.newsJSON = read("news.json")
 	if len(s.loginBody) == 0 {
 		return nil, fmt.Errorf("replay data missing: %s", filepath.Join(replay, "login.proto"))
 	}
@@ -117,11 +147,39 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	}
 	s.loadProgress()
 	// GM 改动后的登录快照（data/state/login.proto）优先于回放原件。
+	localLogin := false
 	if b, err := os.ReadFile(filepath.Join(s.stateDir, "login.proto")); err == nil && len(b) > 0 {
 		s.loginBody = b
+		localLogin = true
+	}
+	if synced, err := syncAllPoolBalances(s.loginBody); err != nil {
+		s.log.Warn("gacha pool balance sync failed", "err", err)
+	} else if !bytes.Equal(synced, s.loginBody) {
+		s.loginBody = synced
+		if localLogin {
+			if err := s.writeLoginStateLocked(synced); err != nil {
+				return nil, fmt.Errorf("persist gacha pool balance sync: %w", err)
+			}
+		}
+	}
+	if refreshed, err := s.refreshGachaAffordable(s.loginBody); err != nil {
+		s.log.Warn("gacha affordable refresh failed", "err", err)
+	} else if !bytes.Equal(refreshed, s.loginBody) {
+		s.loginBody = refreshed
+		if localLogin {
+			if err := s.writeLoginStateLocked(refreshed); err != nil {
+				return nil, fmt.Errorf("persist gacha affordable refresh: %w", err)
+			}
+		}
 	}
 	if err := s.initToken(); err != nil {
 		return nil, err
+	}
+	if rewards, err := parseStageRewards(s.loginBody); err != nil {
+		s.log.Warn("stage reward table parse failed", "err", err)
+	} else {
+		s.stageRewards = rewards
+		s.log.Info("stage reward table loaded", "stages", len(rewards))
 	}
 	return s, nil
 }
@@ -168,8 +226,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		body := s.loginBody
+		ids := s.clearedStageIDsLocked()
+		projected := projectLoginStageIDs(body, ids...)
+		// 蜜室（Eros）人物解锁按已拥有战装即时同步（已拥有但未解锁的人物在这里补齐）。
+		if synced, changed, err := s.syncErosUnlocks(projected); err == nil && changed {
+			projected = synced
+		}
 		s.mu.Unlock()
-		writeProto(w, body)
+		writeProto(w, projected)
 	})
 	mux.HandleFunc("/player/storage", s.handleStorage)
 	mux.HandleFunc("/time", func(w http.ResponseWriter, r *http.Request) {
@@ -187,6 +251,14 @@ func (s *Server) Handler() http.Handler {
 		}
 		writeJSON(w, s.infoJSON)
 	})
+	mux.HandleFunc("/v1/heros-game/news", func(w http.ResponseWriter, r *http.Request) {
+		// 原版公告/新闻接口（api-sermo.pinkcore.net），离线用最近 8 条快照回放，避免真网 1.18MB 拉取+解析造成转圈。
+		if len(s.newsJSON) == 0 {
+			writeJSON(w, []byte("[]"))
+			return
+		}
+		writeJSON(w, s.newsJSON)
+	})
 	mux.HandleFunc("/global_storage", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.globalJSON)
 	})
@@ -198,6 +270,10 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("/purchase/v3/products_by_language", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.productsJSON)
+	})
+	// SDK 支付：未完成订单查询（E27）。此前兜底空响应，客户端 JSON 解析空引用直接崩（商店 NullReferenceException）。
+	mux.HandleFunc("/purchase/v3/erolabs/orders/unfinished", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, []byte(`{"order_ids":[]}`))
 	})
 	// 新手教程关卡链（E19）。
 	mux.HandleFunc("/battle_status", func(w http.ResponseWriter, r *http.Request) {
@@ -211,54 +287,35 @@ func (s *Server) Handler() http.Handler {
 			writeProto(w, b)
 			return
 		}
-		writeProto(w, s.stageBody)
-	})
-	mux.HandleFunc("/stage/", func(w http.ResponseWriter, r *http.Request) {
-		id := strings.TrimPrefix(r.URL.Path, "/stage/")
-		if r.Method == http.MethodPatch {
-			// PATCH = 战斗结果提交；之后 /player/partial 返回通关态投影（E22）。
-			s.mu.Lock()
-			s.cleared = true
-			if id == "MainStageEasy0102" {
-				s.cleared102 = true
-			}
-			s.mu.Unlock()
-			s.saveProgress()
-		}
-		if b, ok := s.stageUpdateByID[id]; ok && len(b) > 0 {
+		// 其余关卡按请求的 stageId/章节动态构造启动响应（旧版写死 stage_start.proto 的
+		// MainStageAvg01A，请求 2-x 时客户端拿到错 stageId 会一直转圈后报网络错误）。
+		if b := s.buildStageStart(body, id); len(b) > 0 {
 			writeProto(w, b)
 			return
 		}
-		writeProto(w, s.stageUpdateBody)
+		writeProto(w, s.stageBody)
 	})
-	// 编队设置（E21）。
-	mux.HandleFunc("/team/set", func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(s.tutorialFlags(), "1-2") && len(s.teamSetEasy0102Body) > 0 {
-			writeProto(w, s.teamSetEasy0102Body)
-			return
-		}
-		writeProto(w, s.teamSetBody)
-	})
+	// 关卡结算（E28/E29）：通关时按 /login 顶层 #3 关卡奖励表真实发奖并写回战役进度；其余形态沿用回放。
+	mux.HandleFunc("/stage/", s.handleStageResult)
+	// 扫荡（E29）：已通关关卡按掉落表发 times 次固定掉落。
+	mux.HandleFunc("/stage_skip", s.handleStageSkip)
+	// 编队设置：教学阶段回放抓包，通关 1-2 之后真实写回模块 4（见 team.go）。
+	mux.HandleFunc("/team/set", s.handleTeamSet)
 	// 抽卡（E23）：按调用次数回放第 1/2 发结果；抽卡成功即把教学状态推进到 1-2（线上由客户端 PUT 写回）。
-	mux.HandleFunc("/gacha/play", func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		s.gachaCount++
-		body := s.gachaPlayBody
-		if s.gachaCount > 1 && len(s.gachaPlay2Body) > 0 {
-			body = s.gachaPlay2Body
-		}
-		merged := s.storageState
-		if len(s.postGachaStorage) > 0 {
-			merged = mergeStorage(s.storageState, s.postGachaStorage)
-			s.storageState = merged
-		}
-		s.mu.Unlock()
-		if len(s.postGachaStorage) > 0 {
-			s.saveState(merged)
-		}
-		s.saveProgress()
-		writeProto(w, body)
-	})
+	// 抽卡（E23/E27）：通用、指定卡池（/gacha/play/{pool}）与配件召唤（/gacha_accessory/play/{pool}）走同一套回放。
+	mux.HandleFunc("/gacha/play", s.handleGachaPlay)
+	mux.HandleFunc("/gacha/play/", s.handleGachaPlay)
+	mux.HandleFunc("/gacha_accessory/play/", s.handleGachaPlay)
+	// 自选 UP 卡池保存选择（E28）：写回池 #15.#2 CurrentSelections 并回模块 6 增量（见 gacha.go）。
+	mux.HandleFunc("/gacha/select", s.handleGachaSelect)
+	mux.HandleFunc("/gacha/reward", s.handleGachaReward)
+	// 商店购买（E31）：凭证兑换箱等走 POST /shop/buy，按 /player/partial?proj=shops 的页内商品扣费发奖。
+	mux.HandleFunc("/shop/buy", s.handleShopBuy)
+	// 邮箱领取：POST /player/mailbox/redeem（repeated #1 = 邮件 id 列表）。
+	mux.HandleFunc("/player/mailbox/redeem", s.handleMailboxRedeem)
+	// 邮箱删除已读：DELETE /player/mailbox（删除 #9 read=1 或 #8 itemGiven=1 的邮件）。
+	mux.HandleFunc("/player/mailbox", s.handleMailboxDelete)
+	mux.HandleFunc("/player/battle_suit/", s.handleBattleSuit)
 	mux.HandleFunc("/gacha/probability/", func(w http.ResponseWriter, r *http.Request) {
 		writeProto(w, s.gachaProbBody)
 	})
@@ -270,26 +327,89 @@ func (s *Server) Handler() http.Handler {
 		writeProto(w, s.missionRewardBody)
 	})
 	// 大厅进入章节时的投影数据（E20）；按教学进度返回通关态投影（E22/E23），避免教程循环。
+	// E26：按 proj 参数分派签到/商店投影，避免客户端拿章节投影解析失败而长转圈。
 	mux.HandleFunc("/player/partial", func(w http.ResponseWriter, r *http.Request) {
+		for _, proj := range r.URL.Query()["proj"] {
+			switch proj {
+			case "sign_ins":
+				if s.isSignedIn() && len(s.partialSignInAfterBody) > 0 {
+					writeProto(w, s.partialSignInAfterBody)
+				} else if len(s.partialSignInBody) > 0 {
+					writeProto(w, s.partialSignInBody)
+				} else {
+					writeProto(w, s.partialAfterGacha2Body)
+				}
+				return
+			case "shops":
+				if len(s.partialShopsBody) > 0 {
+					writeProto(w, s.partialShopsBody)
+					return
+				}
+			}
+		}
 		flags := s.tutorialFlags()
+		s.mu.Lock()
+		cleared, cleared102 := s.cleared, s.cleared102
+		ids := s.clearedStageIDsLocked()
+		s.mu.Unlock()
+		body := s.partialBody
 		switch {
-		case strings.Contains(flags, "1-2") && s.isCleared102() && len(s.partialAfterGacha2Body) > 0:
-			writeProto(w, s.partialAfterGacha2Body)
+		case strings.Contains(flags, "1-2") && cleared102 && len(s.partialAfterGacha2Body) > 0:
+			body = s.partialAfterGacha2Body
 		case strings.Contains(flags, "1-2") && len(s.partialAfterGachaBody) > 0:
-			writeProto(w, s.partialAfterGachaBody)
-		case s.isCleared() || strings.Contains(flags, "GachaOnce"):
-			writeProto(w, s.partialAfterBody)
+			body = s.partialAfterGachaBody
+		case cleared || strings.Contains(flags, "GachaOnce"):
+			body = s.partialAfterBody
+		}
+		if len(ids) > 0 {
+			body, _ = projectCampaignClears(body, ids...)
+		}
+		writeProto(w, body)
+	})
+	// 蜜室/角色胶片解锁（E25）：按路径后缀回放在线抓包响应，并把模块增量并入 /login 快照落盘，
+	// 重启后胶片仍为解锁态。
+	mux.HandleFunc("/player/character/", func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case strings.HasSuffix(p, "/eros/unlock"):
+			body := s.characterUnlockBody
+			if len(body) == 0 {
+				body = s.missionRewardBody
+			}
+			s.applyCharacterDelta(body)
+			s.log.Info("character film unlock", "path", p, "len", len(body))
+			writeProto(w, body)
+		case strings.HasSuffix(p, "/eros/play"):
+			body := s.characterErosPlayBody
+			if len(body) == 0 {
+				body = s.missionRewardBody
+			}
+			s.applyCharacterDelta(body)
+			s.log.Info("character eros play", "path", p, "len", len(body))
+			writeProto(w, body)
+		case strings.HasSuffix(p, "/eros/check"):
+			// 在线抓包 seq27：200 + 空 body。
+			writeProto(w, nil)
 		default:
-			writeProto(w, s.partialBody)
+			// 其余蜜室/角色接口暂无抓包，先回最近一份玩家快照（任务领奖 seq45）。
+			body := s.missionRewardBody
+			if len(body) == 0 {
+				body = s.gachaPlay2Body
+			}
+			s.log.Info("character fallback", "path", p, "len", len(body))
+			writeProto(w, body)
 		}
 	})
-	// 蜜室/角色胶片解锁等 POST（E24）：暂无抓包响应，先回最近一份玩家快照（任务领奖 seq45），
-	// 至少让客户端解析成功（空 body 会被判成「资料已更新」）。
-	mux.HandleFunc("/player/character/", func(w http.ResponseWriter, r *http.Request) {
-		body := s.missionRewardBody
+	// 每日签到（E26）：回放在线 seq33 的奖励增量，并把模块并入 /login 快照落盘，
+	// 之后 /player/partial?proj=sign_ins 返回已签到版投影。
+	mux.HandleFunc("/sign_in/sign", func(w http.ResponseWriter, r *http.Request) {
+		body := s.signInBody
 		if len(body) == 0 {
-			body = s.gachaPlay2Body
+			body = s.missionRewardBody
 		}
+		s.applyCharacterDelta(body)
+		s.markSignedIn()
+		s.log.Info("sign_in sign", "len", len(body))
 		writeProto(w, body)
 	})
 	// 门户（Erolabs 登录页）最小占位。
@@ -302,14 +422,57 @@ func (s *Server) Handler() http.Handler {
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		if r.Method == http.MethodGet || r.Method == http.MethodPut || r.Method == http.MethodPost || r.Method == http.MethodDelete || r.Method == http.MethodPatch {
+		apiLog := r.Method == http.MethodGet || r.Method == http.MethodPut || r.Method == http.MethodPost || r.Method == http.MethodDelete || r.Method == http.MethodPatch
+		if apiLog {
 			s.log.Info("offline api", "method", r.Method, "host", r.Host, "path", r.URL.Path,
 				"query", r.URL.RawQuery, "len", r.ContentLength, "ua", r.Header.Get("User-Agent"),
 				"hdrs", headerSummary(r.Header))
 		}
-		mux.ServeHTTP(w, r)
-		_ = start
+		if apiLog && r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) {
+			rb, _ := io.ReadAll(io.LimitReader(r.Body, 128<<10))
+			_ = r.Body.Close()
+			r.Body = io.NopCloser(bytes.NewReader(rb))
+			h := hex.EncodeToString(rb)
+			if len(h) > 600 {
+				h = h[:600] + "…"
+			}
+			s.log.Info("offline api body", "method", r.Method, "path", r.URL.Path, "req_bytes", len(rb), "hex", h)
+		}
+		tw := &timingWriter{ResponseWriter: w}
+		mux.ServeHTTP(tw, r)
+		if apiLog {
+			s.log.Info("offline api done", "method", r.Method, "path", r.URL.Path, "query", r.URL.RawQuery,
+				"status", tw.statusCode(), "bytes", tw.n, "dur_ms", time.Since(start).Milliseconds())
+		}
 	})
+}
+
+// timingWriter 记录状态码与响应字节数，用于定位客户端转圈卡顿（哪条接口耗时/体积异常）。
+type timingWriter struct {
+	http.ResponseWriter
+	status int
+	n      int
+}
+
+func (t *timingWriter) WriteHeader(c int) {
+	t.status = c
+	t.ResponseWriter.WriteHeader(c)
+}
+
+func (t *timingWriter) Write(b []byte) (int, error) {
+	if t.status == 0 {
+		t.status = http.StatusOK
+	}
+	n, err := t.ResponseWriter.Write(b)
+	t.n += n
+	return n, err
+}
+
+func (t *timingWriter) statusCode() int {
+	if t.status == 0 {
+		return http.StatusOK
+	}
+	return t.status
 }
 
 // tutorialFlags 返回存档中 TUTORIAL_FLAG_DATA 解码后的可读文本（用于判断教学步进）。
@@ -320,16 +483,17 @@ func (s *Server) tutorialFlags() string {
 	return tutorialFlagsOf(state)
 }
 
-func (s *Server) isCleared() bool {
+func (s *Server) isSignedIn() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.cleared
+	return s.signedIn
 }
 
-func (s *Server) isCleared102() bool {
+func (s *Server) markSignedIn() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.cleared102
+	s.signedIn = true
+	s.mu.Unlock()
+	s.saveProgress()
 }
 
 // tutorialFlagsOf 从 storage 消息里取 TUTORIAL_FLAG_DATA 的值并 base64 解码。
@@ -353,6 +517,104 @@ func tutorialFlagsOf(state []byte) string {
 	return ""
 }
 
+// tutorialRawLen 返回 TUTORIAL_FLAG_DATA 值 base64 解码后的字节数（比较新旧用）。
+func tutorialRawLen(v []byte) int {
+	if len(v) < 3 || v[0] != '!' {
+		return len(v)
+	}
+	s := string(v[2:])
+	if raw, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return len(raw)
+	}
+	if raw, err := base64.RawStdEncoding.DecodeString(s); err == nil {
+		return len(raw)
+	}
+	return len(v)
+}
+
+// applyCharacterDelta 把蜜室胶片解锁/播放的「玩家模块增量」响应并入 /login 快照并落盘（E25），
+// 这样客户端重启重新 /login 后胶片仍是解锁态、解锁奖励也还在背包里。
+func (s *Server) applyCharacterDelta(delta []byte) {
+	if len(delta) == 0 {
+		return
+	}
+	s.mu.Lock()
+	merged, err := mergeLoginModules(s.loginBody, delta)
+	if err == nil {
+		err = s.writeLoginStateLocked(merged)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		s.log.Warn("apply login delta failed", "err", err)
+	}
+}
+
+// mergeLoginModules 把一份玩家模块增量并入 /login 快照的 #2（账号快照）。
+// 增量响应结构：顶层 repeated #2，每个块解出来的首字段编号即模块号（E25 实测）；
+// /login 的 #2 里也是同编号的 #2 块。同号模块整块替换，快照里没有的模块追加到末尾。
+func mergeLoginModules(login, delta []byte) ([]byte, error) {
+	top, blk2, err := splitBlk2(login)
+	if err != nil {
+		return login, err
+	}
+	df, err := pbwire.Decode(delta)
+	if err != nil {
+		return login, err
+	}
+	modules := map[int][]byte{}
+	var order []int
+	for _, f := range df {
+		if f.Num != 2 || f.Wire != 2 {
+			continue
+		}
+		fs, err := pbwire.Decode(f.Data)
+		if err != nil || len(fs) == 0 {
+			continue
+		}
+		id := fs[0].Num
+		if _, seen := modules[id]; !seen {
+			order = append(order, id)
+		}
+		modules[id] = f.Data
+	}
+	if len(modules) == 0 {
+		return login, nil
+	}
+	changed := false
+	for i := range blk2 {
+		if blk2[i].Num != 2 || blk2[i].Wire != 2 {
+			continue
+		}
+		fs, err := pbwire.Decode(blk2[i].Data)
+		if err != nil || len(fs) == 0 {
+			continue
+		}
+		if d, ok := modules[fs[0].Num]; ok {
+			if fs[0].Num == 3 {
+				// 背包模块（#3）：按 itemId 取数量并集，避免回放里的旧快照冲掉 GM 发放/已获得的数量。
+				if m, err := mergeInventoryModules(blk2[i].Data, d); err == nil && len(m) > 0 {
+					d = m
+				}
+			}
+			blk2[i].Data = d
+			delete(modules, fs[0].Num)
+			changed = true
+		}
+	}
+	for _, id := range order {
+		d, ok := modules[id]
+		if !ok {
+			continue
+		}
+		blk2 = append(blk2, pbwire.Field{Num: 2, Wire: 2, Data: d})
+		changed = true
+	}
+	if !changed {
+		return login, nil
+	}
+	return rebuildBlk2(top, blk2), nil
+}
+
 // mergeStorage 把 PUT 请求体中的存储条目按 key 覆盖/追加进现有存储。
 // 存储消息结构：repeated Entry field 1 { string key = 1; bytes value = 2; }。
 func mergeStorage(cur, put []byte) []byte {
@@ -365,6 +627,14 @@ func mergeStorage(cur, put []byte) []byte {
 		return put
 	}
 	for _, k := range pk {
+		if k == "TUTORIAL_FLAG_DATA" {
+			if old, ok := vals[k]; ok && tutorialRawLen(old) > tutorialRawLen(pv[k]) {
+				// 客户端偶尔会把更旧的教学旗标整批 PUT 回来（实测 23:12 那次把已完成的
+				// 1-2/Exit~MissionReward/ErosLvUp/menututorialFin_Begin 冲回旧值，导致
+				// 蜜室、抽卡、副本的指引反复出现）。教学进度只增不减，保留更长的那份。
+				continue
+			}
+		}
 		if _, ok := vals[k]; !ok {
 			keys = append(keys, k)
 		}
@@ -416,6 +686,28 @@ func decodeStorageEntries(b []byte) (map[string][]byte, []string, error) {
 	return vals, keys, nil
 }
 
+// storageKeySummary 把 PUT 请求体里的 storage key 拼成一行（便于日志定位哪次 PUT 带回了旧的旗标）。
+func storageKeySummary(b []byte, max int) string {
+	_, keys, err := decodeStorageEntries(b)
+	if err != nil {
+		return ""
+	}
+	out := strings.Join(keys, ",")
+	if len(out) > max {
+		out = out[:max] + "…"
+	}
+	return out
+}
+
+// tutorialRawLenFromState 返回整份 storage 里 TUTORIAL_FLAG_DATA 解码后的字节数。
+func tutorialRawLenFromState(state []byte) int {
+	vals, _, err := decodeStorageEntries(state)
+	if err != nil {
+		return 0
+	}
+	return tutorialRawLen(vals["TUTORIAL_FLAG_DATA"])
+}
+
 func (s *Server) handleStorage(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -444,6 +736,7 @@ func (s *Server) handleStorage(w http.ResponseWriter, r *http.Request) {
 		s.storageState = mergeStorage(s.storageState, raw)
 		merged := s.storageState
 		s.mu.Unlock()
+		s.log.Info("storage put", "bytes", len(raw), "keys", storageKeySummary(raw, 400), "tutorial_len_after", tutorialRawLenFromState(merged))
 		s.saveState(merged)
 		writeProto(w, nil)
 	default:
@@ -464,9 +757,12 @@ func (s *Server) saveState(b []byte) {
 
 // progress 是跨进程持久化的进度标记（教学/关卡/抽卡计数），避免重启后回到旧投影。
 type progress struct {
-	Cleared    bool `json:"cleared"`
-	Cleared102 bool `json:"cleared102"`
-	GachaCount int  `json:"gacha_count"`
+	Cleared    bool           `json:"cleared"`
+	Cleared102 bool           `json:"cleared102"`
+	Cleared103 bool           `json:"cleared103,omitempty"`
+	Stages     map[string]int `json:"stages,omitempty"`
+	SignedIn   bool           `json:"signed_in"`
+	GachaCount int            `json:"gacha_count"`
 }
 
 func (s *Server) progressPath() string {
@@ -474,6 +770,7 @@ func (s *Server) progressPath() string {
 }
 
 func (s *Server) loadProgress() {
+	s.stageStars = map[string]int{}
 	b, err := os.ReadFile(s.progressPath())
 	if err != nil || len(b) == 0 {
 		return
@@ -484,13 +781,46 @@ func (s *Server) loadProgress() {
 	}
 	s.cleared = p.Cleared
 	s.cleared102 = p.Cleared102
+	s.cleared103 = p.Cleared103
+	s.signedIn = p.SignedIn
 	s.gachaCount = p.GachaCount
+	for id, stars := range p.Stages {
+		s.stageStars[id] = stars
+	}
+	// 旧存档兼容：cleared102/cleared103 布尔推出已通关关卡。
+	if p.Cleared102 {
+		if _, ok := s.stageStars[stage102ID]; !ok {
+			s.stageStars[stage102ID] = stageClearStars
+		}
+	}
+	if p.Cleared103 {
+		if _, ok := s.stageStars[stage103ID]; !ok {
+			s.stageStars[stage103ID] = stageClearStars
+		}
+	}
+}
+
+// clearedStageIDsLocked 返回已结算的关卡 id（排序后，保证投影结果稳定）。
+func (s *Server) clearedStageIDsLocked() []string {
+	if len(s.stageStars) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(s.stageStars))
+	for id := range s.stageStars {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 func (s *Server) saveProgress() {
 	s.mu.Lock()
-	p := progress{Cleared: s.cleared, Cleared102: s.cleared102, GachaCount: s.gachaCount}
-	s.mu.Unlock()
+	defer s.mu.Unlock() // 串行写盘，避免旧快照覆盖新进度。
+	s.saveProgressLocked()
+}
+
+func (s *Server) saveProgressLocked() {
+	p := progress{Cleared: s.cleared, Cleared102: s.cleared102, Cleared103: s.cleared103, Stages: s.stageStars, SignedIn: s.signedIn, GachaCount: s.gachaCount}
 	if err := os.MkdirAll(s.stateDir, 0o755); err != nil {
 		s.log.Warn("save progress mkdir failed", "err", err)
 		return
@@ -554,4 +884,191 @@ func HostOf(host string) string {
 		host = host[:i]
 	}
 	return strings.ToLower(host)
+}
+
+// nextRev 递增并返回修订号（delta 响应尾部 field4）。离线合成的响应必须带上比客户端当前更大的修订号，
+// 否则客户端会报「资料已更新」（E27）。
+func (s *Server) nextRev() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nextRevLocked()
+}
+
+func (s *Server) nextRevLocked() uint64 {
+	if s.rev < 100 {
+		s.rev = 100
+	}
+	s.rev++
+	return s.rev
+}
+
+// buildStageStart 按 POST /stage 请求体动态构造关卡启动响应，形态同抓包里的
+// stage_start_easy0101 / stage_start_avg01b：
+//
+//	#1 { #1 区域("Main"), #2 章节("MainEasy2"), #3 stageId, #7 24 位 hex 令牌 }
+//	#2 { #4 修订号, #5 1 }
+//
+// 请求缺章节时返回 nil（调用方回退到旧回放）。
+func (s *Server) buildStageStart(reqBody []byte, stageID string) []byte {
+	if stageID == "" {
+		return nil
+	}
+	region := protoStringField(reqBody, 1)
+	chapter := protoStringField(reqBody, 2)
+	if region == "" {
+		region = "Main"
+	}
+	if chapter == "" {
+		return nil
+	}
+	var token [12]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return nil
+	}
+	head := pbwire.AppendBytes(nil, 1, []byte(region))
+	head = pbwire.AppendBytes(head, 2, []byte(chapter))
+	head = pbwire.AppendBytes(head, 3, []byte(stageID))
+	head = pbwire.AppendBytes(head, 7, []byte(hex.EncodeToString(token[:])))
+	out := pbwire.AppendBytes(nil, 1, head)
+	s.mu.Lock()
+	rev := s.nextRevLocked()
+	s.mu.Unlock()
+	upd := pbwire.AppendUvarint(nil, 4, rev)
+	upd = pbwire.AppendUvarint(upd, 5, 1)
+	return pbwire.AppendBytes(out, 2, upd)
+}
+
+// emptyDelta 构造「无数据变化」的玩家增量响应：只有 field4（修订号）与 field5（标志=1）。
+func (s *Server) emptyDelta() []byte {
+	var b []byte
+	b = pbwire.AppendUvarint(b, 4, s.nextRev())
+	b = pbwire.AppendUvarint(b, 5, 1)
+	return b
+}
+
+// stampDelta 把回放响应尾部的 #4/#5 换成新的修订号，其余字段原样保留（E27）。
+func (s *Server) stampDelta(body []byte) []byte {
+	fs, err := pbwire.Decode(body)
+	if err != nil {
+		return body
+	}
+	out := make([]byte, 0, len(body)+12)
+	for _, f := range fs {
+		if f.Num == 4 || f.Num == 5 {
+			continue
+		}
+		switch f.Wire {
+		case 0:
+			out = pbwire.AppendUvarint(out, f.Num, f.Var)
+		case 2:
+			out = pbwire.AppendBytes(out, f.Num, f.Data)
+		}
+	}
+	out = pbwire.AppendUvarint(out, 4, s.nextRev())
+	out = pbwire.AppendUvarint(out, 5, 1)
+	return out
+}
+
+// parseInvEntries 解析背包模块块（模块号 3）：返回 #3 字段里的条目列表。
+func parseInvEntries(block []byte) ([]pbwire.Field, bool) {
+	fs, err := pbwire.Decode(block)
+	if err != nil {
+		return nil, false
+	}
+	for _, f := range fs {
+		if f.Num == 3 && f.Wire == 2 {
+			es, err := pbwire.Decode(f.Data)
+			if err != nil {
+				return nil, false
+			}
+			return es, true
+		}
+	}
+	return nil, false
+}
+
+// invEntryID 取背包条目（#1 {1: 物品 id, 2: {1: id, 2: 类型, 3: 数量}}）的物品 id。
+func invEntryID(entry []byte) string {
+	ef, err := pbwire.Decode(entry)
+	if err != nil {
+		return ""
+	}
+	for _, f := range ef {
+		if f.Num == 1 && f.Wire == 2 {
+			return string(f.Data)
+		}
+	}
+	return ""
+}
+
+// invEntryCount 取背包条目的数量。
+func invEntryCount(entry []byte) uint64 {
+	ef, err := pbwire.Decode(entry)
+	if err != nil {
+		return 0
+	}
+	for _, f := range ef {
+		if f.Num != 2 || f.Wire != 2 {
+			continue
+		}
+		sub, err := pbwire.Decode(f.Data)
+		if err != nil {
+			return 0
+		}
+		for _, y := range sub {
+			if y.Num == 3 && y.Wire == 0 {
+				return y.Var
+			}
+		}
+	}
+	return 0
+}
+
+// mergeInventoryModules 合并两份背包模块（模块号 3）：按 itemId 取数量较大者并集；
+// 目的地没有的条目追加。这样回放旧 delta 不会把 GM 发放或已获得的物品数量冲掉。
+func mergeInventoryModules(dst, src []byte) ([]byte, error) {
+	dstFields, err := pbwire.Decode(dst)
+	if err != nil {
+		return nil, err
+	}
+	dstEntries, ok := parseInvEntries(dst)
+	if !ok {
+		return nil, nil
+	}
+	srcEntries, ok2 := parseInvEntries(src)
+	if !ok2 {
+		return nil, nil
+	}
+	index := map[string]int{}
+	for i, e := range dstEntries {
+		if e.Num == 1 && e.Wire == 2 {
+			if id := invEntryID(e.Data); id != "" {
+				index[id] = i
+			}
+		}
+	}
+	for _, e := range srcEntries {
+		if e.Num != 1 || e.Wire != 2 {
+			continue
+		}
+		id := invEntryID(e.Data)
+		if id == "" {
+			continue
+		}
+		if i, ok := index[id]; ok {
+			if invEntryCount(e.Data) > invEntryCount(dstEntries[i].Data) {
+				dstEntries[i] = e
+			}
+			continue
+		}
+		index[id] = len(dstEntries)
+		dstEntries = append(dstEntries, e)
+	}
+	for i, f := range dstFields {
+		if f.Num == 3 && f.Wire == 2 {
+			dstFields[i].Data = encodeFields(dstEntries)
+			return encodeFields(dstFields), nil
+		}
+	}
+	return nil, nil
 }

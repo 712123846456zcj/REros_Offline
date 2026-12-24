@@ -8,10 +8,11 @@ var ErrMalformed = errors.New("pbwire: malformed varint or field")
 
 // Field 是一个已解码的 protobuf 字段。
 type Field struct {
-	Num  int
-	Wire int
-	Var  uint64 // wire 0
-	Data []byte // wire 2：长度界定字段的内容（不含长度前缀）
+	Num   int
+	Wire  int
+	Var   uint64 // wire 0
+	Data  []byte // wire 2：长度界定字段的内容（不含长度前缀）
+	Fixed []byte // wire 1（8 字节）/ wire 5（4 字节）的原始小端字节
 }
 
 // Decode 解码顶层字段（嵌套消息不展开）。
@@ -37,6 +38,7 @@ func Decode(b []byte) ([]Field, error) {
 			if pos+8 > len(b) {
 				return nil, ErrMalformed
 			}
+			f.Fixed = b[pos : pos+8]
 			pos += 8
 		case 2:
 			l, n := readVarint(b[pos:])
@@ -50,6 +52,7 @@ func Decode(b []byte) ([]Field, error) {
 			if pos+4 > len(b) {
 				return nil, ErrMalformed
 			}
+			f.Fixed = b[pos : pos+4]
 			pos += 4
 		default:
 			return nil, ErrMalformed
@@ -79,6 +82,18 @@ func AppendBytes(b []byte, num int, data []byte) []byte {
 func AppendUvarint(b []byte, num int, v uint64) []byte {
 	b = AppendVarint(b, uint64(num)<<3|0)
 	return AppendVarint(b, v)
+}
+
+// AppendFixed32 追加一个 wire-type 5 字段（4 字节原始小端数据）。
+func AppendFixed32(b []byte, num int, raw []byte) []byte {
+	b = AppendVarint(b, uint64(num)<<3|5)
+	return append(b, raw...)
+}
+
+// AppendFixed64 追加一个 wire-type 1 字段（8 字节原始小端数据）。
+func AppendFixed64(b []byte, num int, raw []byte) []byte {
+	b = AppendVarint(b, uint64(num)<<3|1)
+	return append(b, raw...)
 }
 
 func readVarint(b []byte) (uint64, int) {
