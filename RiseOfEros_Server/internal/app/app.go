@@ -114,6 +114,11 @@ func (a *App) Run(ctx context.Context) error {
 			} else if n > 0 {
 				a.log.Info("battle suit slots migrated", "suits", n)
 			}
+			if n, derr := off.FixDuplicateBattleSuits(); derr != nil {
+				a.log.Warn("duplicate battle suit migration failed", "err", derr)
+			} else if n > 0 {
+				a.log.Info("duplicate battle suits converted", "removed", n)
+			}
 			if n, oerr := off.SyncOutfitsFromInventory(uint64(time.Now().Unix())); oerr != nil {
 				a.log.Warn("outfit instance migration failed", "err", oerr)
 			} else if n > 0 {

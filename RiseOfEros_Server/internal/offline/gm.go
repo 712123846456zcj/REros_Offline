@@ -82,6 +82,8 @@ func (s *Server) GMHandler() http.Handler {
 	mux.HandleFunc("/api/mails", s.gmMails)
 	mux.HandleFunc("/api/mail", s.gmAddMail)
 	mux.HandleFunc("/api/storage", s.gmStorage)
+	mux.HandleFunc("/api/gacha/modes", s.gmGachaModes)
+	mux.HandleFunc("/api/gacha/mode", s.gmSetGachaMode)
 	return mux
 }
 
@@ -340,6 +342,107 @@ func containsFold(s, q string) bool {
 	return strings.Contains(strings.ToLower(s), q)
 }
 
+// gmGachaModes 返回当前模式表 + 每个池子的 SSR 候选（GM 面板下拉用）。
+func (s *Server) gmGachaModes(w http.ResponseWriter, r *http.Request) {
+	type modeRow struct {
+		Pool   string `json:"pool"`
+		Mode   string `json:"mode"`
+		Target string `json:"target,omitempty"`
+		Mult   uint64 `json:"mult"`
+	}
+	type poolRow struct {
+		ID  string   `json:"id"`
+		SSR []string `json:"ssr"`
+	}
+	s.mu.Lock()
+	rows := make([]modeRow, 0, len(s.gachaModes))
+	for k, v := range s.gachaModes {
+		rows = append(rows, modeRow{Pool: k, Mode: v.Mode, Target: v.Target, Mult: v.Mult})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Pool < rows[j].Pool })
+	pools := []poolRow{}
+	if parsed, err := parseGachaPools(s.loginBody); err == nil {
+		ids := make([]string, 0, len(parsed))
+		for id := range parsed {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			seen := map[string]bool{}
+			ssr := []string{}
+			for _, reward := range parsed[id].effectiveRewards() {
+				if s.rewardLevel(reward.id, reward.kind) == 2 && !seen[reward.id] {
+					seen[reward.id] = true
+					ssr = append(ssr, reward.id)
+				}
+			}
+			sort.Strings(ssr)
+			pools = append(pools, poolRow{ID: id, SSR: ssr})
+		}
+	}
+	s.mu.Unlock()
+	writeJSONObj(w, map[string]any{"ok": true, "modes": rows, "pools": pools})
+}
+
+// gmSetGachaMode 切换池内抽卡模式：pool 留空或 "*" 表示所有池子的默认模式。
+func (s *Server) gmSetGachaMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Pool   string `json:"pool"`
+		Mode   string `json:"mode"`
+		Target string `json:"target"`
+		Mult   uint64 `json:"mult"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	pool := strings.TrimSpace(req.Pool)
+	if pool == "" {
+		pool = "*"
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	target := strings.TrimSpace(req.Target)
+	switch mode {
+	case "", "default":
+		mode = "default"
+	case "random_ssr":
+		target = ""
+	case "pick_ssr":
+		if target == "" {
+			writeErr(w, errors.New("pick_ssr requires target (SSR item id)"))
+			return
+		}
+	default:
+		writeErr(w, errors.New("mode must be default / random_ssr / pick_ssr"))
+		return
+	}
+	if req.Mult != 0 && req.Mult != 1 && req.Mult != 10 {
+		writeErr(w, errors.New("mult must be 0 (all) / 1 / 10"))
+		return
+	}
+	s.mu.Lock()
+	if s.gachaModes == nil {
+		s.gachaModes = map[string]gachaMode{}
+	}
+	if mode == "default" {
+		delete(s.gachaModes, pool)
+	} else {
+		s.gachaModes[pool] = gachaMode{Mode: mode, Target: target, Mult: req.Mult}
+	}
+	err := s.saveGachaModesLocked()
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	s.log.Info("gm gacha mode set", "pool", pool, "mode", mode, "target", target, "mult", req.Mult)
+	writeJSONObj(w, map[string]any{"ok": true, "pool": pool, "mode": mode, "target": target, "mult": req.Mult})
+}
+
 const gmPage = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -404,6 +507,7 @@ const gmPage = `<!doctype html>
   <button data-tab="mail" onclick="tab('mail',this)">发邮件</button>
   <button data-tab="mails" onclick="tab('mails',this)">邮箱</button>
   <button data-tab="storage" onclick="tab('storage',this)">存档</button>
+  <button data-tab="gacha" onclick="tab('gacha',this)">卡池模式</button>
 </nav>
 <main>
   <div class="panel on" id="p-items">
@@ -468,6 +572,30 @@ const gmPage = `<!doctype html>
       <pre id="storage"></pre>
     </section>
   </div>
+
+  <div class="panel" id="p-gacha">
+    <section>
+      <h2>卡池抽卡模式（GM 覆盖，抽卡时生效）</h2>
+      <div class="row" style="margin-bottom:8px">
+        <select id="gmPool" onchange="paintSSR()"></select>
+        <select id="gmMode">
+          <option value="default">默认概率</option>
+          <option value="random_ssr">全随机 SSR</option>
+          <option value="pick_ssr">全指定 SSR</option>
+        </select>
+        <select id="gmMult">
+          <option value="0">单抽+十连</option>
+          <option value="1">仅单抽</option>
+          <option value="10">仅十连</option>
+        </select>
+        <input id="gmTarget" placeholder="指定 SSR id（逗号分隔多个）" style="width:300px" list="gmSSRList">
+        <datalist id="gmSSRList"></datalist>
+        <button class="primary" onclick="setGachaMode()">应用</button>
+      </div>
+      <div class="muted" id="gmHint">池选「* 所有池子」= 全局默认模式；单池条目优先。模式在下一次 /gacha/play 生效。</div>
+      <div class="wrap" style="margin-top:10px"><table id="gmModes"><thead><tr><th>池</th><th>模式</th><th>抽数范围</th><th>指定 SSR</th><th style="width:70px"></th></tr></thead><tbody></tbody></table></div>
+    </section>
+  </div>
 </main>
 <div class="toast" id="toast"></div>
 <script>
@@ -482,6 +610,7 @@ function tab(name,btn){
   if(name==='inv')loadInv();
   if(name==='mails')loadMails();
   if(name==='storage')loadStorage();
+  if(name==='gacha')loadGachaModes();
 }
 async function loadKinds(){
   var r=await fetch('/api/kinds'); var j=await r.json();
@@ -613,6 +742,47 @@ async function loadStorage(){
   document.getElementById('storage').textContent=(j.entries||[]).map(function(e){return e.key+' = '+e.value}).join('\n');
 }
 renderAttach(); loadKinds().then(function(){search()}); loadInv();
+
+var gmPools=[];
+function gachaModeLabel(m){return m==='random_ssr'?'全随机 SSR':(m==='pick_ssr'?'全指定 SSR':'默认概率')}
+function gachaMultLabel(m){return m==='10'?'仅十连':(m==='1'?'仅单抽':'单抽+十连')}
+function paintSSR(){
+  var sel=document.getElementById('gmPool'); var p=sel?sel.value:'';
+  var ssr=[]; gmPools.forEach(function(x){if(x.id===p)ssr=x.ssr||[]});
+  document.getElementById('gmSSRList').innerHTML=ssr.map(function(id){return '<option value="'+esc(id)+'"></option>'}).join('');
+}
+async function loadGachaModes(){
+  var r=await fetch('/api/gacha/modes'); var j=await r.json();
+  gmPools=j.pools||[]; var modes=j.modes||[];
+  var sel=document.getElementById('gmPool'); var cur=sel.value;
+  sel.innerHTML='<option value="*">* 所有池子</option>'+gmPools.map(function(p){return '<option value="'+esc(p.id)+'">'+esc(p.id)+'（SSR '+(p.ssr||[]).length+'）</option>'}).join('');
+  if(cur)sel.value=cur;
+  paintSSR();
+  var tb=document.querySelector('#gmModes tbody'); tb.innerHTML='';
+  if(!modes.length){tb.innerHTML='<tr><td colspan="5" class="muted">全部卡池使用默认概率</td></tr>';return}
+  modes.forEach(function(m){
+    var tr=document.createElement('tr');
+    tr.innerHTML='<td class="mono">'+esc(m.pool)+'</td><td>'+esc(gachaModeLabel(m.mode))+'</td><td>'+esc(gachaMultLabel(String(m.mult||0)))+'</td><td class="mono">'+esc(m.target||'-')+'</td><td></td>';
+    var b=document.createElement('button'); b.className='ghost'; b.textContent='清除';
+    (function(pool){b.onclick=function(){delGachaMode(pool)}})(m.pool);
+    tr.lastChild.appendChild(b); tb.appendChild(tr);
+  });
+}
+async function setGachaMode(){
+  var pool=document.getElementById('gmPool').value;
+  var mode=document.getElementById('gmMode').value;
+  var mult=parseInt(document.getElementById('gmMult').value||'0');
+  var target=document.getElementById('gmTarget').value.trim();
+  if(mode==='pick_ssr'&&!target){toast('请填指定 SSR id');return}
+  var r=await fetch('/api/gacha/mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pool:pool,mode:mode,target:target,mult:mult})});
+  var j=await r.json();
+  if(j.ok){toast('已设置：'+pool+' → '+gachaModeLabel(mode)+' '+gachaMultLabel(String(mult)));loadGachaModes()}else{toast('失败: '+j.error)}
+}
+async function delGachaMode(pool){
+  var r=await fetch('/api/gacha/mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pool:pool,mode:'default'})});
+  var j=await r.json();
+  if(j.ok){toast('已清除 '+pool);loadGachaModes()}else{toast('失败: '+j.error)}
+}
 </script>
 </body>
 </html>

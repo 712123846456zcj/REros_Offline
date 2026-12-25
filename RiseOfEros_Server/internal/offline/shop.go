@@ -233,6 +233,7 @@ func (s *Server) commitShopBuyLocked(reqBody []byte, now uint64) ([]byte, int, e
 		return nil, http.StatusInternalServerError, err
 	}
 	owned := map[string]bool{}
+	suitStates := ownedSuitStates(suitModule)
 	for _, e := range gachaEntriesOf(suitModule) {
 		uid := protoStringField(e.Data, 1)
 		if uid != "" {
@@ -259,8 +260,14 @@ func (s *Server) commitShopBuyLocked(reqBody []byte, now uint64) ([]byte, int, e
 			}
 			for i := uint64(0); i < n; i++ {
 				id := rw.ID
-				if owned[id] {
-					records = append(records, gachaRewardRecord(id, "BattleSuit", nil))
+				if st, dup := suitStates[id]; dup {
+					// 重复角色：自动折算为铭印进背包。
+					itemID, qty := duplicateSuitInscription(id, st)
+					if login, _, err = GiveItem(login, itemID, suitEnergyKind, int64(qty)); err != nil {
+						return nil, http.StatusInternalServerError, err
+					}
+					have[itemID] += qty
+					records = append(records, gachaRewardRecordCount(itemID, suitEnergyKind, qty, nil))
 					continue
 				}
 				level := s.rewardLevel(id, "BattleSuit")
@@ -274,6 +281,7 @@ func (s *Server) commitShopBuyLocked(reqBody []byte, now uint64) ([]byte, int, e
 				}
 				suitAdd = pbwire.AppendBytes(suitAdd, 1, gachaEntry(id, ownedState))
 				owned[id] = true
+				suitStates[id] = ownedState
 				records = append(records, gachaRewardRecord(id, "BattleSuit", popup))
 			}
 			continue

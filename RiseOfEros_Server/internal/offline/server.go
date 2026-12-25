@@ -38,6 +38,7 @@ type Server struct {
 	cleared102   bool                    // 是否已提交过 1-2 战斗结果（PATCH /stage/MainStageEasy0102）
 	signedIn     bool                    // 是否已调用过 /sign_in/sign（E26）
 	gachaCount   int                     // /gacha/play 调用次数（决定回放第几发的响应）
+	gachaModes   map[string]gachaMode    // GM 卡池模式覆盖（pool id 或 "*"；state/gacha_modes.json）
 	stageStars   map[string]int          // stageId → 已结算星数（进度，落 progress.json.stages）
 	stageRewards map[string]*stageReward // /login 顶层 #3 关卡奖励表（客户端「固定奖励」面板同源）
 	vipLevels    []VipLevelRow           // SETTINGS VipLevels（VIP 经验→等级，vip_levels.csv；未加载用内置阈值）
@@ -151,6 +152,7 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 		s.storageState = b
 	}
 	s.loadProgress()
+	s.loadGachaModesLocked()
 	// GM 改动后的登录快照（data/state/login.proto）优先于回放原件。
 	localLogin := false
 	if b, err := os.ReadFile(filepath.Join(s.stateDir, "login.proto")); err == nil && len(b) > 0 {
@@ -715,11 +717,18 @@ func mergeStorage(cur, put []byte) []byte {
 	}
 	for _, k := range pk {
 		if k == "TUTORIAL_FLAG_DATA" {
-			if old, ok := vals[k]; ok && tutorialRawLen(old) > tutorialRawLen(pv[k]) {
+			if old, ok := vals[k]; ok {
 				// 客户端偶尔会把更旧的教学旗标整批 PUT 回来（实测 23:12 那次把已完成的
 				// 1-2/Exit~MissionReward/ErosLvUp/menututorialFin_Begin 冲回旧值，导致
-				// 蜜室、抽卡、副本的指引反复出现）。教学进度只增不减，保留更长的那份。
-				continue
+				// 蜜室、抽卡、副本的指引反复出现）。教学进度只增不减：解出双方旗标做并集。
+				// 旧实现比较压缩后长度，但 FastLZ 压缩长度与旗标数量不单调，会误判丢新旗标。
+				if mergedTut, ok := mergeTutorialFlags(old, pv[k]); ok {
+					vals[k] = mergedTut
+					continue
+				}
+				if tutorialRawLen(old) > tutorialRawLen(pv[k]) {
+					continue
+				}
 			}
 		}
 		if _, ok := vals[k]; !ok {

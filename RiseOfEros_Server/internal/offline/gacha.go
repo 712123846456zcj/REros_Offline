@@ -923,6 +923,7 @@ func (s *Server) commitGachaDrawLocked(poolID, unitName string, rng func() float
 		return nil, http.StatusInternalServerError, err
 	}
 	owned := map[string]bool{}
+	suitStates := ownedSuitStates(suitModule)
 	for _, e := range gachaEntriesOf(suitModule) {
 		uid := protoStringField(e.Data, 1)
 		if uid == "" {
@@ -946,8 +947,17 @@ func (s *Server) commitGachaDrawLocked(poolID, unitName string, rng func() float
 	suitAdd, artAdd := []byte(nil), []byte(nil)
 	var records [][]byte
 	var gains []gachaCost
+	mode := s.gachaModeForLocked(poolID)
+	modeOn := gachaModeApplies(mode, unit.mult)
 	for n := uint64(0); n < unit.mult; n++ {
-		r := s.pickGachaReward(pool, rng(), owned)
+		var r gachaReward
+		picked := false
+		if modeOn {
+			r, picked = s.pickGachaModeReward(pool, mode, rng(), owned)
+		}
+		if !picked {
+			r = s.pickGachaReward(pool, rng(), owned)
+		}
 		level := s.rewardLevel(r.id, r.kind)
 		rlevel := 0
 		if level > 0 {
@@ -956,6 +966,16 @@ func (s *Server) commitGachaDrawLocked(poolID, unitName string, rng func() float
 		pool.updateGachaPromises(r.kind, rlevel)
 		switch r.kind {
 		case "BattleSuit":
+			// 重复角色：不新增实例，按觉醒规则自动折算为铭印。
+			if ownedState, dup := suitStates[r.id]; dup {
+				itemID, qty := duplicateSuitInscription(r.id, ownedState)
+				gains = append(gains, gachaCost{itemID, suitEnergyKind, qty})
+				// 客户端（ReceiveBackendReward._GetPlayGachaEvents）只按 source 物品决定结果卡/演出；
+				// 重复战装必须把 BattleSuit 作为 source，真正入账的铭印放在 items 里，
+				// 否则 source 是非实例物品会被整条丢弃 → GachaFlowEvent[] 为空 → 抽卡流程越界回退。
+				records = append(records, gachaGainRecord(r.id, r.kind, 1, itemID, suitEnergyKind, qty))
+				continue
+			}
 			uid := r.id
 			ownedState, popup, err := makeGachaInstance(s.gachaPlay2Body, r, uid, strconv.Itoa(rlevel), now)
 			if err != nil {
@@ -963,6 +983,7 @@ func (s *Server) commitGachaDrawLocked(poolID, unitName string, rng func() float
 			}
 			suitAdd = pbwire.AppendBytes(suitAdd, 1, gachaEntry(uid, ownedState))
 			owned[uid] = true
+			suitStates[r.id] = ownedState
 			records = append(records, gachaRewardRecord(r.id, r.kind, popup))
 		case "Artifact":
 			uid, err := newArtifactUID(artUIDs)
@@ -1348,6 +1369,16 @@ func newArtifactUID(existing map[string]bool) (string, error) {
 		}
 	}
 	return "", errors.New("artifact uid collision")
+}
+
+// gachaGainRecord 构造一条「展示物品 source + 实际入账物品 items」的抽卡获得记录
+// （GainItemInfo{ #1: ItemOutput{Item source}, #2: repeated ItemOutput{Item real} }）。
+// 用于重复战装折算铭印：source 仍是原战装（客户端据此决定结果卡与演出），
+// items 是真正入账的铭印。实测：若 source 直接填铭印，客户端会丢弃整条记录。
+func gachaGainRecord(sourceID, sourceKind string, sourceQty uint64, realID, realKind string, realQty uint64) []byte {
+	out := pbwire.AppendBytes(nil, 1, pbwire.AppendBytes(nil, 1, itemMsg(sourceID, sourceKind, sourceQty)))
+	out = pbwire.AppendBytes(out, 2, pbwire.AppendBytes(nil, 1, itemMsg(realID, realKind, realQty)))
+	return out
 }
 
 // gachaRewardRecordCount 同 gachaRewardRecord，但物品数量可指定（累计抽卡奖励用）。
