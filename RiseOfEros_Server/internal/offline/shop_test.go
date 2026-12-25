@@ -99,6 +99,9 @@ func TestShopBuyVoucherGrantsSuit(t *testing.T) {
 	if len(delta2) == 0 {
 		t.Fatal("second buy returned empty delta")
 	}
+	if got := invCount(t, s.loginBody, "energy_suit_Kart_8"); got != 10 {
+		t.Fatalf("suit inscription after second buy = %d, want 10", got)
+	}
 	// 凭证用完：第三次买 409。
 	if _, status, err := s.commitShopBuyLocked(req, 1766500200); err == nil || status != http.StatusConflict {
 		t.Fatalf("third buy status=%d err=%v, want 409", status, err)

@@ -1,65 +1,43 @@
 package offline
 
 import (
+	"bytes"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
-	"strconv"
 	"testing"
+
+	"github.com/eros-offline/riseofeseros/internal/pbwire"
 )
 
 func TestDuplicateSuitInscription(t *testing.T) {
-	s := gachaFixture(t)
-	_, blocks, err := splitBlk2(s.loginBody)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, mod, err := loginModule(blocks, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	states := ownedSuitStates(mod)
-	var suitID string
-	var st []byte
-	for id, v := range states {
-		if _, ok := suitCharacterEnergyOverride[id]; !ok && suitCustomDataValue(v, "Rank") != "6" {
-			suitID, st = id, v
-			break
-		}
-	}
-	if suitID == "" {
-		t.Skip("no suitable suit in fixture")
-	}
-	rarity, _ := strconv.Atoi(suitCustomDataValue(st, "Rarity"))
-	wantQty := uint64(rarity + 1)
-
-	// 未满阶：战装专属铭印 ×10。
-	if got := suitEnergyID(suitID); got != "energy_suit_"+suitID[5:] {
-		t.Fatalf("suitEnergyID = %q", got)
-	}
-	if id, qty := duplicateSuitInscription(suitID, st); id != suitEnergyID(suitID) || qty != suitEnergyPerDup {
-		t.Fatalf("dup = %q x%d, want %q x10", id, qty, suitEnergyID(suitID))
-	}
-
-	// 满阶（Rank=6）：人物神力铭印 ×(稀有度+1)=3。
-	full, _, err := setSuitCustomData(st, map[string]string{"Rank": "6"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantChar := suitCharacterEnergyID(suitID)
-	if id, qty := duplicateSuitInscription(suitID, full); id != wantChar || qty != wantQty {
-		t.Fatalf("max-rank dup = %q x%d, want %q x%d", id, qty, wantChar, wantQty)
-	}
-
-	// 特例角色映射（来自 BattleSuitInfo.CharacterEnergyId）。
-	cases := map[string]string{
-		"suit_crowdemon_003":     "energy_character_roboguard",
-		"suit_mobileturrent_001": "energy_character_mechanimal",
-		"suit_Diviner_1":         "energy_character_mystery",
-		"suit_Ines_1":            "energy_character_Ines",
-	}
-	for sid, want := range cases {
-		if got := suitCharacterEnergyID(sid); got != want {
-			t.Fatalf("suitCharacterEnergyID(%q) = %q, want %q", sid, got, want)
+	s := &Server{items: []ItemRow{
+		{ID: "suit_Ines_3", Kind: "suit", Rarity: "1"},
+		{ID: "suit_Ines_1", Kind: "suit", Rarity: "2"},
+		{ID: "suit_crowdemon_003", Kind: "suit", Rarity: "1"},
+		{ID: "suit_mobileturrent_001", Kind: "suit", Rarity: "0"},
+		{ID: "suit_Diviner_1", Kind: "suit", Rarity: "1"},
+		{ID: "suit_bad", Kind: "suit", Rarity: "3"},
+	}}
+	for _, c := range []struct {
+		suit, rank, currentRarity, wantID string
+		wantQty                           uint64
+	}{
+		{"suit_Ines_3", "5", "2", "energy_suit_Ines_3", 10},
+		{"suit_Ines_3", "6", "2", "energy_character_Ines", 2},
+		{"suit_Ines_1", "6", "3", "energy_character_Ines", 3},
+		{"suit_crowdemon_003", "6", "2", "energy_character_roboguard", 2},
+		{"suit_mobileturrent_001", "6", "2", "energy_character_mechanimal", 1},
+		{"suit_Diviner_1", "6", "2", "energy_character_mystery", 2},
+		{"suit_unknown", "6", "2", "", 0},
+		{"suit_bad", "6", "2", "", 0},
+	} {
+		state := pbwire.AppendBytes(nil, 5, gachaEntry("Rank", []byte(c.rank)))
+		state = pbwire.AppendBytes(state, 5, gachaEntry("Rarity", []byte(c.currentRarity)))
+		id, qty, err := s.duplicateSuitInscription(c.suit, state)
+		if id != c.wantID || qty != c.wantQty || (err != nil) != (c.wantQty == 0) {
+			t.Errorf("%s Rank=%s Rarity=%s: got %q x%d, %v; want %q x%d", c.suit, c.rank, c.currentRarity, id, qty, err, c.wantID, c.wantQty)
 		}
 	}
 }
@@ -75,48 +53,123 @@ func TestGachaDuplicateSuitConvertsToInscription(t *testing.T) {
 	if pool == nil {
 		t.Fatal("resident pool missing")
 	}
-	var ssr []string
+	var unowned []string
 	for _, r := range pool.effectiveRewards() {
-		if s.rewardLevel(r.id, r.kind) == 2 {
-			ssr = append(ssr, r.id)
+		if r.kind == "BattleSuit" && s.rewardLevel(r.id, r.kind) == 2 && suitEntries(t, s.loginBody, r.id) == 0 {
+			unowned = append(unowned, r.id)
 		}
 	}
-	sort.Strings(ssr)
-	target := ssr[0]
-	_, blocks, _ := splitBlk2(s.loginBody)
-	_, _, mod, _ := loginModule(blocks, 5)
-	if _, owned := ownedSuitStates(mod)[target]; owned {
-		t.Skipf("fixture already owns %s", target)
+	if len(unowned) == 0 {
+		t.Fatal("no unowned SSR BattleSuit in resident pool")
 	}
-
-	s.gachaModes = map[string]gachaMode{residentPool: {Mode: "pick_ssr", Target: target, Mult: 1}}
-	if _, status, err := s.commitGachaDrawLocked(residentPool, residentUnit, func() float64 { return 0.42 }); err != nil || status != http.StatusOK {
-		t.Fatalf("first draw: status=%d err=%v", status, err)
+	sort.Strings(unowned)
+	target := unowned[0]
+	s.gachaModes = map[string]gachaMode{residentPool: {Mode: "pick_ssr", Target: target, Mult: 10}}
+	draw := func() []byte {
+		t.Helper()
+		delta, status, err := s.commitGachaDrawLocked(residentPool, "ResidentBattlesuitUnit10", func() float64 { return 0.42 })
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("draw: status=%d err=%v", status, err)
+		}
+		return delta
 	}
-	before := invCount(t, s.loginBody, suitEnergyID(target))
-	if before != 0 {
-		t.Fatalf("inscription before dup = %d, want 0", before)
-	}
-
-	// 再抽同一只：应折算为战装铭印 ×10，且不新增实例条目。
-	if _, status, err := s.commitGachaDrawLocked(residentPool, residentUnit, func() float64 { return 0.42 }); err != nil || status != http.StatusOK {
-		t.Fatalf("dup draw: status=%d err=%v", status, err)
-	}
-	after := invCount(t, s.loginBody, suitEnergyID(target))
-	if after != before+suitEnergyPerDup {
-		t.Fatalf("inscription after dup = %d, want %d", after, before+suitEnergyPerDup)
-	}
-	_, blocks, _ = splitBlk2(s.loginBody)
-	_, _, mod, _ = loginModule(blocks, 5)
-	n := 0
-	for _, e := range gachaEntriesOf(mod) {
-		if id := protoStringField(gachaBytes(e.Data, 2), 2); id == target {
-			n++
+	checkDuplicateRecords := func(delta []byte, wantID string, wantQty uint64, wantRecords int) {
+		t.Helper()
+		var sources, converted int
+		for _, rec := range deltaRecords(t, delta) {
+			source := gachaBytes(gachaBytes(rec, 1), 1)
+			if protoStringField(source, 2) != "BattleSuit" {
+				continue
+			}
+			sources++
+			if id := protoStringField(source, 1); id != target {
+				t.Fatalf("source id = %q, want %q", id, target)
+			}
+			// 新实例和重复结果的 source 相同；仅重复结果将铭印作为实际奖励。
+			real := gachaBytes(gachaBytes(rec, 2), 1)
+			if sources == 1 && wantRecords == 9 && protoStringField(real, 2) != suitEnergyKind {
+				continue
+			}
+			if protoStringField(real, 1) != wantID || protoStringField(real, 2) != suitEnergyKind || protoVarintField(real, 3) != wantQty {
+				t.Fatalf("reward %d = %q/%q x%d, want %q/%q x%d", sources, protoStringField(real, 1), protoStringField(real, 2), protoVarintField(real, 3), wantID, suitEnergyKind, wantQty)
+			}
+			converted++
+		}
+		if sources != 10 || converted != wantRecords {
+			t.Fatalf("sources=%d converted=%d, want 10/%d", sources, converted, wantRecords)
 		}
 	}
-	if n != 1 {
-		t.Fatalf("owned instances of %s = %d, want 1", target, n)
+	loadState := func(login []byte) ([]pbwire.Field, []pbwire.Field, []byte, int, []byte) {
+		t.Helper()
+		top, blocks, err := splitBlk2(login)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx, _, mod, err := loginModule(blocks, 5)
+		if err != nil || idx < 0 {
+			t.Fatalf("battle suit module: idx=%d err=%v", idx, err)
+		}
+		_, st, ok := lookupSuitEntry(mod, target)
+		if !ok || suitEntries(t, login, target) != 1 {
+			t.Fatalf("expected exactly one instance for %s", target)
+		}
+		return top, blocks, mod, idx, st
 	}
+
+	suitEnergy, charEnergy := suitEnergyID(target), suitCharacterEnergyID(target)
+	suitBefore, charBefore := invCount(t, s.loginBody, suitEnergy), invCount(t, s.loginBody, charEnergy)
+	checkDuplicateRecords(draw(), suitEnergy, 10, 9)
+	top, blocks, mod, idx, state := loadState(s.loginBody)
+	if rank := suitCustomDataValue(state, "Rank"); rank != "0" {
+		t.Fatalf("first ten draws changed Rank to %q, want 0", rank)
+	}
+	if got := invCount(t, s.loginBody, suitEnergy); got != suitBefore+90 {
+		t.Fatalf("first ten draws: suit inscriptions=%d, want %d", got, suitBefore+90)
+	}
+	if got := invCount(t, s.loginBody, charEnergy); got != charBefore {
+		t.Fatalf("first ten draws: character inscriptions=%d, want %d", got, charBefore)
+	}
+
+	// 只造测试快照：满阶且当前 Rarity=3，静态 SSR InitRarity=2。
+	state, _, err = setSuitCustomData(state, map[string]string{"Rank": "6", "Rarity": "3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var patched []byte
+	for _, entry := range gachaEntriesOf(mod) {
+		if protoStringField(entry.Data, 1) == target {
+			entry.Data = gachaEntry(target, state)
+		}
+		patched = appendField(patched, entry)
+	}
+	blocks, err = setLoginModule(blocks, idx, 5, patched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeLoginStateLocked(rebuildBlk2(top, blocks)); err != nil {
+		t.Fatal(err)
+	}
+	giveAllGachaCurrency(t, s)
+	checkDuplicateRecords(draw(), charEnergy, 3, 10)
+	checkSaved := func(login []byte) {
+		t.Helper()
+		_, _, _, _, got := loadState(login)
+		if !bytes.Equal(got, state) {
+			t.Fatal("max-rank duplicate draw changed the owned instance")
+		}
+		if got := invCount(t, login, charEnergy); got != charBefore+30 {
+			t.Fatalf("max-rank ten draws: character inscriptions=%d, want %d", got, charBefore+30)
+		}
+		if got := invCount(t, login, suitEnergy); got != suitBefore+90 {
+			t.Fatalf("max-rank ten draws: suit inscriptions=%d, want %d", got, suitBefore+90)
+		}
+	}
+	checkSaved(s.loginBody)
+	persisted, err := os.ReadFile(filepath.Join(s.stateDir, "login.proto"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSaved(persisted)
 }
 
 func TestFixDuplicateBattleSuits(t *testing.T) {

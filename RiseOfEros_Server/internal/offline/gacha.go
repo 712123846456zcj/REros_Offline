@@ -968,7 +968,10 @@ func (s *Server) commitGachaDrawLocked(poolID, unitName string, rng func() float
 		case "BattleSuit":
 			// 重复角色：不新增实例，按觉醒规则自动折算为铭印。
 			if ownedState, dup := suitStates[r.id]; dup {
-				itemID, qty := duplicateSuitInscription(r.id, ownedState)
+				itemID, qty, err := s.duplicateSuitInscription(r.id, ownedState)
+				if err != nil {
+					return nil, http.StatusServiceUnavailable, err
+				}
 				gains = append(gains, gachaCost{itemID, suitEnergyKind, qty})
 				// 客户端（ReceiveBackendReward._GetPlayGachaEvents）只按 source 物品决定结果卡/演出；
 				// 重复战装必须把 BattleSuit 作为 source，真正入账的铭印放在 items 里，

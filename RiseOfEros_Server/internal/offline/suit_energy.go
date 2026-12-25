@@ -1,26 +1,18 @@
 package offline
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 )
 
-// 战装（BattleSuit / 角色）觉醒与重复转换规则：
-//   - 觉醒阶级：customData.Rank，0..6（6 星）；升阶表 BattleSuitAwaken（SourceRank 0..5）每级消耗 100 枚
-//     对应铭印 + 5000 金币。
-//   - 重复获得已拥有的战装：不新增实例，自动转换为铭印（BattleSuitEnergy）：
-//       Rank < 6  → 战装专属铭印 energy_suit_<suffix> ×10（BattleSuitInfo.EnergyQty 恒为 10）；
-//       Rank >= 6 → 人物神力铭印 energy_character_<character> ×(InitRarity+1)
-//                   （BattleSuitInfo.CharacterEnergyQty：稀有度 0/1/2 → 1/2/3）。
-//
-// 表来源：客户端 anvil SETTINGS_DATASET 的 BattleSuitInfo / BattleSuitAwaken / BattleSuitSkillLevelInfo /
-// ItemProperties，本地化 GachaFlow.BattleSuitEnergyHint、TutorialDescription.tutorial_BattleSuitAwaken_1、
-// BattleSuitAwakenPopup.EnergyExchangePopupDescription（见 docs/evidence 与 05-协议规格.md）。
-
+// 重复战装不增加实例或 Rank，只入账铭印。当前离线规则按 Rank 选取
+// BattleSuitInfo 的 EnergyId/EnergyQty（未满阶）或 CharacterEnergyId/CharacterEnergyQty（满阶）。
+// 静态量和适用范围见 docs/evidence/2026-12-25-战装觉醒与铭印静态表核对.md。
 const (
-	suitEnergyKind        = "BattleSuitEnergy"
-	suitEnergyPerDup      = 10
-	suitMaxAwakenRank     = 6
+	suitEnergyKind    = "BattleSuitEnergy"
+	suitEnergyPerDup  = 10
+	suitMaxAwakenRank = 6
 )
 
 // suitCharacterEnergyOverride 记录 BattleSuitInfo 中 CharacterEnergyId 与战装后缀首段不一致的 6 个特例。
@@ -55,18 +47,19 @@ func suitCharacterEnergyID(suitID string) string {
 	return "energy_character_" + char
 }
 
-// duplicateSuitInscription 计算重复获得已拥有战装时折算的铭印 ID 与数量。
-// ownedState 为模块 5 里已有战装实例的 ownedState（含 customData JSON 的 Rank/Rarity）。
-func duplicateSuitInscription(suitID string, ownedState []byte) (string, uint64) {
+// duplicateSuitInscription 按已有战装的 Rank 选择铭印，不使用实例当前的 Rarity。
+func (s *Server) duplicateSuitInscription(suitID string, ownedState []byte) (string, uint64, error) {
 	rank, _ := strconv.Atoi(suitCustomDataValue(ownedState, "Rank"))
-	if rank >= suitMaxAwakenRank {
-		rarity, _ := strconv.Atoi(suitCustomDataValue(ownedState, "Rarity"))
-		if rarity < 0 {
-			rarity = 0
-		}
-		return suitCharacterEnergyID(suitID), uint64(rarity + 1)
+	if rank < suitMaxAwakenRank {
+		return suitEnergyID(suitID), suitEnergyPerDup, nil
 	}
-	return suitEnergyID(suitID), suitEnergyPerDup
+	// items.csv 的战装 rarity 来自 BattleSuitInfo.InitRarity。
+	// 表中所有战装的 CharacterEnergyQty 都等于 InitRarity+1；当前 Rarity 不是该列。
+	initialRarity := s.rewardLevel(suitID, "BattleSuit")
+	if initialRarity < 0 || initialRarity > 2 {
+		return "", 0, fmt.Errorf("duplicate battle suit %q: missing or invalid initial rarity", suitID)
+	}
+	return suitCharacterEnergyID(suitID), uint64(initialRarity + 1), nil
 }
 
 // ownedSuitStates 从模块 5 收集 suitID → ownedState（同 ID 多实例时保留第一个）。
@@ -124,7 +117,10 @@ func (s *Server) FixDuplicateBattleSuits() (int, error) {
 			out = appendField(out, e)
 			continue
 		}
-		itemID, qty := duplicateSuitInscription(id, seen[id])
+		itemID, qty, err := s.duplicateSuitInscription(id, seen[id])
+		if err != nil {
+			return 0, err
+		}
 		if _, ok := gains[itemID]; !ok {
 			order = append(order, itemID)
 		}

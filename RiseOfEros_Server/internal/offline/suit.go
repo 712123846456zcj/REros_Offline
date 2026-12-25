@@ -761,13 +761,38 @@ func (s *Server) commitBattleSuitOutfitLocked(suitID string, reqBody []byte, now
 func (s *Server) handleBattleSuit(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/player/battle_suit/")
 	parts := strings.Split(rest, "/")
-	if r.Method != http.MethodPost || len(parts) != 2 {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if len(parts) == 4 && parts[1] == "skill" && parts[3] == "upgrade" {
+		index, err := strconv.Atoi(parts[2])
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		reqBody, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		s.mu.Lock()
+		delta, status, err := s.commitBattleSuitSkillUpgradeLocked(parts[0], index, reqBody)
+		s.mu.Unlock()
+		if err != nil {
+			s.log.Warn("battle suit skill upgrade rejected", "suit", parts[0], "skill", index, "status", status, "err", err)
+		}
+		if status != http.StatusOK {
+			http.Error(w, err.Error(), status)
+			return
+		}
+		s.log.Info("battle suit skill upgrade settled", "suit", parts[0], "skill", index, "req_bytes", len(reqBody), "resp_bytes", len(delta))
+		writeProto(w, delta)
+		return
+	}
+	if len(parts) != 2 {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 	suitID, action := parts[0], parts[1]
 	switch action {
-	case "upgrade", "equip", "outfit":
+	case "upgrade", "equip", "outfit", "awake":
 	default:
 		// 其它养成操作暂未实现：保持旧行为（200 空响应），等客户端实测再补。
 		s.log.Info("battle suit action unimplemented", "suit", suitID, "action", action, "req_bytes", r.ContentLength)
@@ -780,6 +805,8 @@ func (s *Server) handleBattleSuit(w http.ResponseWriter, r *http.Request) {
 	var status int
 	var err error
 	switch action {
+	case "awake":
+		delta, status, err = s.commitBattleSuitAwakeLocked(suitID, reqBody)
 	case "equip":
 		delta, status, err = s.commitBattleSuitEquipLocked(suitID, reqBody, uint64(time.Now().Unix()))
 	case "outfit":
