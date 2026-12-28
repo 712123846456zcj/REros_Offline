@@ -202,7 +202,36 @@ func (s *Server) commitBattleSuitUpgradeLocked(suitID string, reqBody []byte, no
 		return nil, http.StatusNotFound, fmt.Errorf("battle suit %q not owned", suitID)
 	}
 
-	// 库存校验 + 前置检查
+	if len(s.suitTotals) == 0 || len(s.suitItemExp) == 0 {
+		return nil, http.StatusServiceUnavailable, errors.New("battle suit experience tables missing")
+	}
+	rules, err := suitProgression()
+	if err != nil {
+		return nil, http.StatusServiceUnavailable, err
+	}
+	_, cap, err := rules.currentBreakCap(state)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	level, err := suitProgressValue(state, "Level", 1)
+	if err != nil || level == 0 {
+		return nil, http.StatusInternalServerError, errors.New("invalid battle suit level")
+	}
+	if level >= cap.level {
+		return nil, http.StatusConflict, errors.New("battle suit has reached its current level cap")
+	}
+	if cap.level > uint64(len(s.suitTotals)) {
+		return nil, http.StatusServiceUnavailable, errors.New("battle suit experience table does not cover the current cap")
+	}
+	exp, err := suitProgressValue(state, "Exp", 0)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	maxTotal := s.suitTotals[cap.level-1]
+	baseTotal := s.suitTotals[level-1]
+	remaining := maxTotal - baseTotal - min(exp, maxTotal-baseTotal)
+	total := maxTotal - remaining
+
 	inv, err := Inventory(s.loginBody)
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
@@ -211,37 +240,28 @@ func (s *Server) commitBattleSuitUpgradeLocked(suitID string, reqBody []byte, no
 	for _, it := range inv {
 		have[it.ID] = it.Count
 	}
-	var gain uint64
 	need := map[string]uint64{}
 	order := []gachaCost{}
 	for _, p := range payments {
+		itemExp := s.suitItemExp[p.id]
+		if itemExp == 0 || p.kind != "BattleSuitExp" {
+			return nil, http.StatusBadRequest, fmt.Errorf("invalid battle suit experience item %s", p.id)
+		}
+		if p.count > have[p.id]-need[p.id] {
+			return nil, http.StatusConflict, fmt.Errorf("not enough %s", p.id)
+		}
 		if need[p.id] == 0 {
 			order = append(order, p)
 		}
 		need[p.id] += p.count
-		gain += p.count * s.suitItemExp[p.id]
-	}
-	for _, p := range order {
-		if have[p.id] < need[p.id] {
-			return nil, http.StatusConflict, fmt.Errorf("not enough %s (have %d, need %d)", p.id, have[p.id], need[p.id])
+		remaining = maxTotal - total
+		if p.count <= remaining/itemExp {
+			total += p.count * itemExp
+		} else {
+			total = maxTotal
 		}
 	}
-
-	// 当前等级 / 级内经验
-	level, _ := strconv.ParseUint(suitCustomDataValue(state, "Level"), 10, 64)
-	if level == 0 {
-		level = 1
-	}
-	exp, _ := strconv.ParseUint(suitCustomDataValue(state, "Exp"), 10, 64)
-	var baseTotal uint64
-	if int(level) <= len(s.suitTotals) {
-		baseTotal = s.suitTotals[level-1]
-	}
-	total := baseTotal + exp + gain
 	newLevel, newExp := s.battleSuitLevelExp(total)
-	if newLevel < level {
-		newLevel = level
-	}
 
 	// 扣道具
 	login := s.loginBody
@@ -792,7 +812,7 @@ func (s *Server) handleBattleSuit(w http.ResponseWriter, r *http.Request) {
 	}
 	suitID, action := parts[0], parts[1]
 	switch action {
-	case "upgrade", "equip", "outfit", "awake", "divinebond":
+	case "upgrade", "equip", "outfit", "awake", "divinebond", "break_through", "evolve":
 	default:
 		// 其它养成操作暂未实现：保持旧行为（200 空响应），等客户端实测再补。
 		s.log.Info("battle suit action unimplemented", "suit", suitID, "action", action, "req_bytes", r.ContentLength)
@@ -814,6 +834,8 @@ func (s *Server) handleBattleSuit(w http.ResponseWriter, r *http.Request) {
 	var status int
 	var err error
 	switch action {
+	case "break_through", "evolve":
+		delta, status, err = s.commitBattleSuitProgressionLocked(suitID, action, reqBody)
 	case "divinebond":
 		delta, status, err = s.commitBattleSuitDivineBondLocked(suitID, reqBody)
 	case "awake":

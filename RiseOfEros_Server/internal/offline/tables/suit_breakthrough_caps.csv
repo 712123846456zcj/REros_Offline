@@ -1,0 +1,7 @@
+stage,max_level,can_break
+0,20,True
+1,40,True
+2,50,True
+3,60,True
+4,65,True
+5,70,False

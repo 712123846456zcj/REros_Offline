@@ -418,9 +418,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/player/counts", func(w http.ResponseWriter, r *http.Request) {
 		writeProto(w, s.playerCountsBody)
 	})
-	mux.HandleFunc("/player/mission/reward", func(w http.ResponseWriter, r *http.Request) {
-		writeProto(w, s.missionRewardBody)
-	})
+	mux.HandleFunc("/player/mission/reward", s.handleMissionReward)
 	// 大厅进入章节时的投影数据（E20）；按教学进度返回通关态投影（E22/E23），避免教程循环。
 	// E26：按 proj 参数分派签到/商店投影，避免客户端拿章节投影解析失败而长转圈。
 	mux.HandleFunc("/player/partial", func(w http.ResponseWriter, r *http.Request) {

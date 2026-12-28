@@ -4,6 +4,10 @@
 .gocache/
 RiseOfEros_Server/bin/
 RiseOfEros_Server/dist/
+RiseOfEros_Launcher/bin/
+RiseOfEros_Launcher/obj/
+RiseOfEros_Launcher/publish/
+RiseOfEros_Launcher/publish-*/
 *.exe
 *.log
 

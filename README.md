@@ -1,136 +1,36 @@
-# Rise of Eros 社区离线服务端
+# Rise of Eros 社区离线版
 
-Rise of Eros（慾神幻想）的社区开源离线服务端（Online2Offline），纯 Go 实现（无 CGO）。
-目标：让玩家用自建本地服务端连接原版客户端继续游玩。非商业、免费、不接入真实支付渠道。
+[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-> **当前状态**：v0.1.x 为骨架版本 —— 仅提供 HTTP 健康检查与 TCP 协议探针，完整的账号/登录/业务接口仍在开发中。
-> 发行版内容与用法以本 README 为准。
+Rise of Eros（慾神幻想）的免费开源社区离线项目。用原版客户端连接自己电脑上的服务端，不接入官方在线服务或真实支付。
 
----
+## 目前能玩什么？
 
-## 一、发行版游玩教程（玩家）
+- **基本可用**：副本、抽卡、装备、GM 后台、皮肤、开箱、蜜室。少量特殊副本及部分副本奖励、进度尚未实现。
+- **还在完善**：部分角色强化与养成已实现；部分任务页、成就与活跃度宝箱的领奖还不完整。暂不追求补齐所有边缘玩法。
+- 项目仍处于早期阶段，已经有一批稳定可玩的基础功能。遇到严重问题，请在 [Issues](https://github.com/712123846456zcj/REros_Offline/issues) 报告，附上版本、所在页面和复现步骤。
 
-### 1. 下载
+## 下载与启动
 
-> 原版客户端仅支持 Windows，故本项目只提供 Windows x64 服务端。
+**仅支持 Windows x64 PC。客户端约 35 GB。不是手机版，不是手机版——手机屏幕太小，操作不方便，所以没做。**
 
-到本仓库的 **Releases** 页面下载：
+首个整合发行版正在准备，发布后请到 [Releases](https://github.com/712123846456zcj/REros_Offline/releases) 下载。发行包保持轻量：内含**离线登录器、编译好的服务端、客户端补丁和简明说明书**。约 35 GB 的原版客户端压缩包须另行准备，不包含在发行包里。
 
-`riseofeseros_<版本>_windows_amd64.zip`
+1. 分别解压发行包和原版客户端，按包内说明放置客户端并应用补丁。
+2. 打开 `RiseOfEros.OfflineLauncher.exe`，创建或登录本地账户。
+3. 点击「进入游戏」，登录器会一键启动本地服务端和客户端。不用手动开终端；保留服务端的数据目录即可保留本地存档。
 
-### 2. 解压
-
-压缩包解压后包含：
-
-```
-riseofeseros.exe      服务端主程序
-config.json           配置文件
-README.md             本教程
-```
-
-建议解压到**不含中文和空格**的目录，例如 `D:\RiseOfErosServer\`。
-
-### 3. 启动
-
-Windows（PowerShell 或 CMD）：
+## 开发与配置
 
 ```powershell
-cd D:\RiseOfErosServer
-.\riseofeseros.exe -config .\config.json
+# 服务端：Go 1.27+，纯 Go，无 CGO
+cd RiseOfEros_Server
+go build -trimpath -o bin/riseofeseros.exe ./cmd/riseofeseros
+.\bin\riseofeseros.exe -config configs/config.json
 ```
 
-命令行参数：
+- `RiseOfEros_Server/`：服务端源码。`configs/config.json` 设置 `data_dir`（相对于配置文件）与 HTTP、游戏探针、HTTPS API、GM 后台监听地址。默认仅监听本机；GM 后台不要对公网开放。
+- 离线登录器通过整合发行包提供，不在本仓库公开源码范围内。支持用 `launcher.json` 配置服务端程序、配置文件与客户端路径。
+- 从源码编译不等于安装完整游戏：还需要兼容的客户端补丁及服务端启动数据。Git 仓库不包含原版客户端整包或个人存档。
 
-| 参数 | 说明 | 默认值 |
-|------|------|--------|
-| `-config <路径>` | 配置文件路径（不存在时使用内置默认值） | `configs/config.json` |
-| `-version` | 打印版本号后退出 | — |
-
-按 `Ctrl+C` 优雅退出。
-
-### 4. 验证服务已启动
-
-控制台应出现类似日志：
-
-```
-level=INFO msg=starting version=0.1.0 config=config.json
-level=INFO msg="http listening" addr=127.0.0.1:8080
-level=INFO msg="game probe listening" addr=127.0.0.1:7777
-```
-
-浏览器或 curl 访问 `http://127.0.0.1:8080/healthz`，返回：
-
-```json
-{"status":"ok"}
-```
-
-### 5. 配置文件 `config.json`
-
-```json
-{
-  "data_dir": "data",
-  "http": { "addr": "127.0.0.1:8080" },
-  "game": { "addr": "127.0.0.1:7777" },
-  "log_level": "info",
-  "probe_hex_limit": 256
-}
-```
-
-| 字段 | 说明 | 默认值 |
-|------|------|--------|
-| `data_dir` | 存档与静态表根目录，相对路径以**配置文件所在目录**为基准 | `data` |
-| `http.addr` | 管理/健康检查 HTTP 监听地址（仅本机访问用 `127.0.0.1`；要对外监听改 `0.0.0.0:8080`） | `127.0.0.1:8080` |
-| `game.addr` | 游戏协议监听地址（当前为协议探针） | `127.0.0.1:7777` |
-| `log_level` | 日志级别：`debug` / `info` / `warn` / `error` | `info` |
-| `probe_hex_limit` | 探针日志单条最多打印的字节数 | `256` |
-
-端口被占用时程序会直接报错退出，改 `http.addr` / `game.addr` 的端口即可。
-
-### 6. 客户端接入
-
-当前发行版**尚未提供客户端接入补丁/离线客户端**；客户端连接与游玩步骤将随协议实装后的版本一并发布在 Releases 中。
-
----
-
-## 二、从源码构建（开发者）
-
-环境要求：**Go 1.27 及以上**（见 `RiseOfEros_Server/go.mod`），纯标准库，无 CGO，无外部运行依赖。
-
-```bash
-git clone https://github.com/712123846456zcj/REros_Offline.git
-cd REros_Offline/RiseOfEros_Server
-go build -trimpath -ldflags "-s -w -X main.version=0.1.0-dev" -o bin/riseofeseros ./cmd/riseofeseros
-./bin/riseofeseros -config configs/config.json
-```
-
-脚本（需 `go` 在 PATH 中）：
-
-```powershell
-# 本地构建 → bin\riseofeseros.exe
-powershell -NoProfile -File .\scripts\build.ps1
-
-# 发行版打包（windows/amd64）→ dist\riseofeseros_<版本>_windows_amd64.zip
-powershell -NoProfile -File .\scripts\release.ps1 -Version 0.1.0
-```
-
-### 目录结构
-
-```
-RiseOfEros_Server/
-  cmd/riseofeseros/     入口（-config / -version）
-  internal/config/      配置加载（JSON）
-  internal/app/         HTTP 管理面 + TCP 探针装配
-  internal/protocol/    协议层（待实装）
-  internal/game/        玩法逻辑（待实装）
-  configs/config.json   默认配置
-  scripts/build.ps1     本地构建脚本
-  scripts/release.ps1   发行版打包脚本
-```
-
----
-
-## 三、声明
-
-- 本项目为社区免费开源项目，仅在游戏官方停止服务后用于个人离线游玩与研究，不运营任何在线服务，不接入真实支付渠道。
-- 本项目与游戏版权方、发行方无关；发行版不包含任何游戏客户端文件或游戏资源。
-- 游戏内一切内容、素材、商标版权归原权利人所有。
+本项目与游戏官方无关。游戏素材和商标归原权利人所有。

@@ -377,7 +377,7 @@ func TestBattleSuitUpgradeRoute(t *testing.T) {
 		t.Fatal("route returned empty body")
 	}
 	// 未实现的操作保持 200 空响应
-	req2 := httptest.NewRequest(http.MethodPost, "/player/battle_suit/suit_Ines_3/evolve", strings.NewReader(""))
+	req2 := httptest.NewRequest(http.MethodPost, "/player/battle_suit/suit_Ines_3/future_action", strings.NewReader(""))
 	rec2 := httptest.NewRecorder()
 	s.handleBattleSuit(rec2, req2)
 	if rec2.Code != http.StatusOK || rec2.Body.Len() != 0 {
