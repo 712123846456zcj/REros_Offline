@@ -179,7 +179,8 @@ func findInventoryBlock(blk2 []pbwire.Field) int {
 	return -1
 }
 
-// findMailBlock 找到邮箱子块：内容是 #10，里面含 "global_mail" 或 "gm_mail" 字符串。
+// findMailBlock recognizes the replay marker or the metadata-only mailbox
+// left after removing all repeated #1 entries.
 func findMailBlock(blk2 []pbwire.Field) int {
 	for i := 0; i < blockCount(blk2); i++ {
 		fs, err := blockFields(blk2, i)
@@ -190,12 +191,49 @@ func findMailBlock(blk2 []pbwire.Field) int {
 			if f.Num != 10 || f.Wire != 2 {
 				continue
 			}
-			if bytesContains(f.Data, []byte("_mail")) {
+			entries, err := pbwire.Decode(f.Data)
+			if err != nil {
+				continue
+			}
+			var hasEntries, hasMetadata bool
+			for _, e := range entries {
+				if e.Num == 1 && e.Wire == 2 {
+					hasEntries = true
+					if bytesContains(e.Data, []byte("_mail:")) {
+						return i
+					}
+				}
+				if e.Num == 2 && e.Wire == 0 && e.Var > 0 {
+					hasMetadata = true
+				}
+			}
+			if !hasEntries && hasMetadata {
 				return i
 			}
 		}
 	}
 	return -1
+}
+
+func replayMailTemplate(login []byte) []byte {
+	_, blocks, err := splitBlk2(login)
+	if err != nil {
+		return nil
+	}
+	idx := findMailBlock(blocks)
+	if idx < 0 {
+		return nil
+	}
+	_, entries, err := mailEntriesField(blocks, idx)
+	if err != nil {
+		return nil
+	}
+	for _, entry := range entries {
+		if entry.Num == 1 && entry.Wire == 2 {
+			return entry.Data
+		}
+	}
+	return nil
 }
 
 func bytesContains(b, sub []byte) bool {
@@ -477,6 +515,39 @@ func (s *Server) PruneInventoryLeftovers() (int, error) {
 	return n, nil
 }
 
+// ensureMailModule 从模板登录快照补入缺失的邮箱模块 10，不改动其他模块。
+func ensureMailModule(login, template []byte) ([]byte, bool, error) {
+	top, blocks, err := splitBlk2(login)
+	if err != nil {
+		return login, false, err
+	}
+	if findMailBlock(blocks) >= 0 {
+		return login, false, nil
+	}
+	_, templateBlocks, err := splitBlk2(template)
+	if err != nil {
+		return login, false, err
+	}
+	templateIdx, _, module, err := loginModule(templateBlocks, 10)
+	if err != nil {
+		return login, false, err
+	}
+	if templateIdx < 0 || len(module) == 0 {
+		return login, false, errors.New("mail module missing from replay template")
+	}
+	// Formal snapshots can contain an empty/partial #10 field that is not a mailbox.
+	// Replace that placeholder in place instead of treating field presence as validity.
+	existingIdx, _, _, err := loginModule(blocks, 10)
+	if err != nil {
+		return login, false, err
+	}
+	blocks, err = setLoginModule(blocks, existingIdx, 10, module)
+	if err != nil {
+		return login, false, err
+	}
+	return rebuildBlk2(top, blocks), true, nil
+}
+
 // Mails 读取 /login 邮箱里的邮件。
 func Mails(login []byte) ([]Mail, error) {
 	_, blk2, err := splitBlk2(login)
@@ -557,6 +628,10 @@ func parseMail(b []byte) Mail {
 
 // AddMail 在 /login 邮箱子块追加一封邮件（克隆模板邮件并改写字段）。
 func AddMail(login []byte, title, body string, items []MailItem, expireDays int) ([]byte, Mail, error) {
+	return addMail(login, nil, title, body, items, expireDays)
+}
+
+func addMail(login, fallbackTemplate []byte, title, body string, items []MailItem, expireDays int) ([]byte, Mail, error) {
 	top, blk2, err := splitBlk2(login)
 	if err != nil {
 		return login, Mail{}, err
@@ -581,7 +656,14 @@ func AddMail(login []byte, title, body string, items []MailItem, expireDays int)
 	if fieldIdx < 0 {
 		return login, Mail{}, errors.New("mail entries not found")
 	}
-	if len(entries) == 0 {
+	tpl := fallbackTemplate
+	for _, entry := range entries {
+		if entry.Num == 1 && entry.Wire == 2 {
+			tpl = entry.Data
+			break
+		}
+	}
+	if len(tpl) == 0 {
 		return login, Mail{}, errors.New("no template mail to clone")
 	}
 	now := uint64(time.Now().Unix())
@@ -590,7 +672,6 @@ func AddMail(login []byte, title, body string, items []MailItem, expireDays int)
 	}
 	expire := now + uint64(expireDays)*86400
 
-	tpl := entries[0].Data
 	rid := make([]byte, 12)
 	if _, err := rand.Read(rid); err != nil {
 		return login, Mail{}, err
@@ -632,6 +713,9 @@ func AddMail(login []byte, title, body string, items []MailItem, expireDays int)
 			out = pbwire.AppendBytes(out, 15, []byte("gm_mail:"+id+":true:all:"+UID))
 		case 16:
 			out = pbwire.AppendBytes(out, 16, []byte("gm:"+id))
+		case 8, 9:
+			// 每封新邮件都必须从未领取、未读开始；不能继承模板邮件的状态。
+			out = pbwire.AppendUvarint(out, f.Num, 0)
 		default:
 			out = appendField(out, f)
 		}

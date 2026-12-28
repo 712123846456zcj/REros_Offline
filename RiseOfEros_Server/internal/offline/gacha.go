@@ -522,73 +522,45 @@ func (s *Server) rewardLevel(id, kind string) int {
 	return -1
 }
 
-// pickGachaReward 按权重抽一格；有保底触发时先限定稀有度/类型，重复套装再退让过滤。
-func (s *Server) pickGachaReward(pool *gachaPool, draw float64, ownedSuits map[string]bool) gachaReward {
-	type cand struct {
-		r     gachaReward
-		level int
+// pickGachaReward uses the published pool weights; ownership affects only settlement.
+func (s *Server) pickGachaReward(pool *gachaPool, draw float64) gachaReward {
+	var rewards []gachaReward
+	for _, r := range pool.effectiveRewards() {
+		if r.weight > 0 {
+			rewards = append(rewards, r)
+		}
 	}
-	rewards := pool.effectiveRewards()
-	cands := make([]cand, 0, len(rewards))
-	for _, r := range rewards {
-		cands = append(cands, cand{r, s.rewardLevel(r.id, r.kind)})
+	if len(rewards) == 0 {
+		return gachaReward{}
 	}
-	floor, floorKind := 0, ""
+	list := rewards
+	best := 0
 	for _, pr := range pool.promises {
-		if pr.level <= 0 || pr.remain > 1 {
+		if pr.remain > 1 || pr.level <= best {
 			continue
 		}
-		if pr.level > floor {
-			floor, floorKind = pr.level, pr.rewardType
-		}
-	}
-	filter := func(floor int, kind string, skipOwned bool) []cand {
-		out := make([]cand, 0, len(cands))
-		for _, c := range cands {
-			if floor > 0 && c.level < floor {
-				continue
+		var matches []gachaReward
+		for _, r := range rewards {
+			if (pr.rewardType == "" || r.kind == pr.rewardType) && s.rewardLevel(r.id, r.kind) >= pr.level {
+				matches = append(matches, r)
 			}
-			if floor > 0 && kind != "" && c.r.kind != kind {
-				continue
-			}
-			if skipOwned && c.r.kind == "BattleSuit" && ownedSuits[c.r.id] {
-				continue
-			}
-			out = append(out, c)
 		}
-		return out
-	}
-	layers := [][]cand{}
-	if floor > 0 {
-		layers = append(layers, filter(floor, floorKind, true), filter(floor, "", true))
-	}
-	layers = append(layers, filter(0, "", true))
-	if floor > 0 {
-		layers = append(layers, filter(floor, floorKind, false), filter(floor, "", false))
-	}
-	layers = append(layers, filter(0, "", false))
-	var list []cand
-	for _, l := range layers {
-		if len(l) > 0 {
-			list = l
-			break
+		if len(matches) > 0 {
+			list, best = matches, pr.level
 		}
-	}
-	if len(list) == 0 {
-		list = cands
 	}
 	var total float64
-	for _, c := range list {
-		total += c.r.weight
+	for _, r := range list {
+		total += r.weight
 	}
 	x := draw * total
-	for _, c := range list {
-		if x < c.r.weight {
-			return c.r
+	for _, r := range list {
+		if x < r.weight {
+			return r
 		}
-		x -= c.r.weight
+		x -= r.weight
 	}
-	return list[len(list)-1].r
+	return list[len(list)-1]
 }
 
 // updateGachaPromises 根据本抽结果推进保底：抽到 >= 该稀有度重置为 total，否则 remain-1。
@@ -602,7 +574,7 @@ func (p *gachaPool) updateGachaPromises(kind string, level int) {
 		case pr.remain > 1:
 			pr.remain--
 		default:
-			pr.remain = pr.total
+			pr.remain = 1
 		}
 	}
 }
@@ -857,11 +829,11 @@ func (s *Server) handleGachaPlay(w http.ResponseWriter, r *http.Request) {
 			merged = mergeStorage(s.storageState, s.postGachaStorage)
 			s.storageState = merged
 		}
-		s.mu.Unlock()
 		if len(s.postGachaStorage) > 0 {
 			s.saveState(merged)
 		}
-		s.saveProgress()
+		s.saveProgressLocked()
+		s.mu.Unlock()
 		body = s.stampDelta(body)
 		s.log.Info("gacha play (tutorial replay)", "path", r.URL.Path, "req_bytes", len(reqBody), "resp_bytes", len(body))
 		writeProto(w, body)
@@ -956,7 +928,10 @@ func (s *Server) commitGachaDrawLocked(poolID, unitName string, rng func() float
 			r, picked = s.pickGachaModeReward(pool, mode, rng(), owned)
 		}
 		if !picked {
-			r = s.pickGachaReward(pool, rng(), owned)
+			r = s.pickGachaReward(pool, rng())
+			if r.id == "" {
+				return nil, http.StatusConflict, errors.New("gacha pool has no positive-weight reward")
+			}
 		}
 		level := s.rewardLevel(r.id, r.kind)
 		rlevel := 0
@@ -968,7 +943,7 @@ func (s *Server) commitGachaDrawLocked(poolID, unitName string, rng func() float
 		case "BattleSuit":
 			// 重复角色：不新增实例，按觉醒规则自动折算为铭印。
 			if ownedState, dup := suitStates[r.id]; dup {
-				itemID, qty, err := s.duplicateSuitInscription(r.id, ownedState)
+				itemID, qty, err := s.duplicateSuitInscription(r.id, ownedState, gachaSuitEnergyPerDup)
 				if err != nil {
 					return nil, http.StatusServiceUnavailable, err
 				}

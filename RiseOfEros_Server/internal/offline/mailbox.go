@@ -2,6 +2,7 @@ package offline
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -21,6 +22,31 @@ import (
 // 事务：逐封筛选「在请求列表里且 #8 未领」的邮件 → 取出 #7 附件 → 入账（堆叠进背包、
 // 实例类进模块 5/7/8）→ 置 #8=1、#9=1 → delta 带 GainItemEvent 记录组 + 背包 +
 // 实例模块 + 邮箱模块（10）。重复领取（已领/不存在）幂等回 200，只刷新邮箱模块。
+
+// projectMailboxPartial 把当前登录快照的邮箱模块拼入静态 partial 投影。
+// /player/partial?proj=mailbox 使用各模块独立的顶层 #2 包装块；其它回放模块和顶层修订字段保持不变。
+func projectMailboxPartial(partial, login []byte) ([]byte, error) {
+	mailBlock := loginModuleBlock(login, 10)
+	if len(mailBlock) == 0 {
+		return nil, errors.New("mail module missing from login snapshot")
+	}
+	fields, err := pbwire.Decode(partial)
+	if err != nil {
+		return nil, fmt.Errorf("decode mailbox partial: %w", err)
+	}
+	out := make([]pbwire.Field, 0, len(fields)+1)
+	for _, field := range fields {
+		if field.Num == 2 && field.Wire == 2 {
+			module, decodeErr := pbwire.Decode(field.Data)
+			if decodeErr == nil && len(module) > 0 && module[0].Num == 10 {
+				continue
+			}
+		}
+		out = append(out, field)
+	}
+	out = append(out, pbwire.Field{Num: 2, Wire: 2, Data: mailBlock})
+	return encodeFields(out), nil
+}
 
 // parseMailboxRedeem 解析请求里的邮件 id 列表。
 func parseMailboxRedeem(body []byte) []string {

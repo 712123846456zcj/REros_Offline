@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -204,14 +205,22 @@ func readCSVMap(path string) ([]map[string]string, error) {
 		return nil, err
 	}
 	defer f.Close()
-	rd := csv.NewReader(f)
+	rows, err := parseCSVMap(f)
+	if err != nil {
+		return nil, fmt.Errorf("read csv %s: %w", path, err)
+	}
+	return rows, nil
+}
+
+func parseCSVMap(source io.Reader) ([]map[string]string, error) {
+	rd := csv.NewReader(source)
 	rd.FieldsPerRecord = -1
 	all, err := rd.ReadAll()
 	if err != nil {
 		return nil, err
 	}
 	if len(all) < 1 {
-		return nil, errors.New("empty csv " + path)
+		return nil, errors.New("empty csv")
 	}
 	head := all[0]
 	out := make([]map[string]string, 0, len(all)-1)

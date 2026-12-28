@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -43,12 +44,14 @@ type Server struct {
 	stageRewards map[string]*stageReward // /login 顶层 #3 关卡奖励表（客户端「固定奖励」面板同源）
 	vipLevels    []VipLevelRow           // SETTINGS VipLevels（VIP 经验→等级，vip_levels.csv；未加载用内置阈值）
 
-	equipment        map[string]*EquipmentRow         // 装备静态表（equipment.csv）
-	equipmentStats   map[string]*equipmentStatRow     // 装备词条区间（equipment_stat.csv）
-	equipmentSubPool map[string][]equipmentStatWeight // 副词条池（equipment_stat_pool.csv）
-	equipmentSetPool map[string][]equipmentSetWeight  // 套装池 → 套装 Id（equipment_set_pool.csv）
-	equipmentSetIDs  map[string]bool                  // 合法套装 Id（equipment_set.csv）
-	rev              uint64                           // 合成/改写 delta 响应尾部的修订号（field4），必须高于客户端当前值
+	equipment        map[string]*EquipmentRow          // 装备静态表（equipment.csv）
+	equipmentStats   map[string]*equipmentStatRow      // 装备词条区间（equipment_stat.csv）
+	equipmentSubPool map[string][]equipmentStatWeight  // 副词条池（equipment_stat_pool.csv）
+	equipmentSetPool map[string][]equipmentSetWeight   // 套装池 → 套装 Id（equipment_set_pool.csv）
+	equipmentSetIDs  map[string]bool                   // 合法套装 Id（equipment_set.csv）
+	divineBond       map[string]map[int]divineBondNode // 内置神绊节点、费用与前置条件
+	eros             *erosRules                        // 蜜室礼物、角色适配、胶片与解锁经验静态表
+	rev              uint64                            // 合成/改写 delta 响应尾部的修订号（field4），必须高于客户端当前值
 
 	loginBody              []byte            // 已把 #1 字段替换为本地签发 jwt 的 /login 响应
 	battleStatusBody       []byte            // GET /battle_status 响应（空 protobuf）
@@ -68,8 +71,6 @@ type Server struct {
 	gachaProbBody          []byte            // GET /gacha/probability/* 响应（E23）
 	playerCountsBody       []byte            // POST /player/counts 响应（E23）
 	missionRewardBody      []byte            // POST /player/mission/reward 响应（E23）
-	characterUnlockBody    []byte            // POST /player/character/{char}/film/{film}/eros/unlock 响应（E25）
-	characterErosPlayBody  []byte            // POST /player/character/{char}/film/{film}/eros/play 响应（E25）
 	partialSignInBody      []byte            // GET /player/partial?proj=sign_ins 响应（未签到，E26）
 	partialSignInAfterBody []byte            // GET /player/partial?proj=sign_ins 响应（已签到，E26）
 	partialShopsBody       []byte            // GET /player/partial?proj=shops 响应（E26）
@@ -82,19 +83,49 @@ type Server struct {
 	globalJSON             []byte
 	sdkLoginJSON           []byte
 	sdkPlayerJSON          []byte
+	offlineAccount         *offlineAccountState
+	offlineAccounts        map[string]offlineAccountState
+	offlineStateRoot       string
+	offlinePrimaryID       string
+	offlineStarterLogin    []byte
+	offlineMailTemplate    []byte
 	productsJSON           []byte
 	newsJSON               []byte
 	items                  []ItemRow         // GM 物品表（data/tables/items.csv）
 	exchange               []ExchangeRow     // 货币兑换表（data/tables/item_exchange.csv）
 	playerLevels           []PlayerLevelRow  // 玩家等级表（data/tables/player_levels.csv）
 	stageExp               map[string]uint64 // 关卡通关经验（data/tables/stage_exp.csv）
+	giftboxes              map[string][]giftboxReward
 	suitTotals             []uint64          // 战装等级累计经验阈值（battle_suit_exp_to_level.csv）
 	suitItemExp            map[string]uint64 // 战装经验道具 → 经验（battle_suit_exp_items.csv）
 }
 
 // New 从 dataDir/replay 载入回放数据。
 func New(dataDir string, log *slog.Logger) (*Server, error) {
-	s := &Server{log: log, stateDir: filepath.Join(dataDir, "state")}
+	stateDir := filepath.Join(dataDir, "state")
+	s := &Server{log: log, stateDir: stateDir, offlineStateRoot: stateDir}
+	var err error
+	s.divineBond, err = loadDivineBondNodes()
+	if err != nil {
+		return nil, fmt.Errorf("load divine bond tables: %w", err)
+	}
+	if s.log != nil {
+		s.log.Info("divine bond tables loaded", "suits", len(s.divineBond))
+	}
+	s.giftboxes, err = loadAccessoryGiftboxes()
+	if err != nil {
+		return nil, fmt.Errorf("load accessory giftbox table: %w", err)
+	}
+	if s.log != nil {
+		s.log.Info("accessory giftbox table loaded", "giftboxes", len(s.giftboxes))
+	}
+	s.eros, err = loadErosRules()
+	if err != nil {
+		return nil, fmt.Errorf("load Eros tables: %w", err)
+	}
+	if s.log != nil {
+		s.log.Info("Eros tables loaded", "films", len(s.eros.films), "characters", len(s.eros.gifts))
+	}
 	replay := filepath.Join(dataDir, "replay")
 	read := func(name string) []byte {
 		b, err := os.ReadFile(filepath.Join(replay, name))
@@ -131,8 +162,6 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	s.gachaProbBody = read("gacha_probability_resident.proto")
 	s.playerCountsBody = read("player_counts.proto")
 	s.missionRewardBody = read("mission_reward.proto")
-	s.characterUnlockBody = read("character_unlock.proto")
-	s.characterErosPlayBody = read("character_eros_play.proto")
 	s.partialSignInBody = read("player_partial_sign_in.proto")
 	s.partialSignInAfterBody = read("player_partial_sign_in_after.proto")
 	s.partialShopsBody = read("player_partial_shops.proto")
@@ -143,6 +172,11 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	s.globalJSON = read("global_storage.json")
 	s.sdkLoginJSON = read("sdk_login.json")
 	s.sdkPlayerJSON = read("sdk_player.json")
+	s.offlineStarterLogin = read("login_initial.proto")
+	s.offlineMailTemplate = replayMailTemplate(s.loginBody)
+	if err := s.loadOfflineAccountLocked(); err != nil {
+		return nil, fmt.Errorf("load offline account: %w", err)
+	}
 	s.productsJSON = read("products.json")
 	s.newsJSON = read("news.json")
 	if len(s.loginBody) == 0 {
@@ -153,53 +187,87 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	}
 	s.loadProgress()
 	s.loadGachaModesLocked()
-	// GM 改动后的登录快照（data/state/login.proto）优先于回放原件。
-	localLogin := false
+	replayLogin := s.loginBody
+	s.loginBody = s.prepareLoginSnapshot(replayLogin, s.usesFreshStart())
 	if b, err := os.ReadFile(filepath.Join(s.stateDir, "login.proto")); err == nil && len(b) > 0 {
-		s.loginBody = b
-		localLogin = true
-	}
-	if synced, err := syncAllPoolBalances(s.loginBody); err != nil {
-		s.log.Warn("gacha pool balance sync failed", "err", err)
-	} else if !bytes.Equal(synced, s.loginBody) {
-		s.loginBody = synced
-		if localLogin {
-			if err := s.writeLoginStateLocked(synced); err != nil {
-				return nil, fmt.Errorf("persist gacha pool balance sync: %w", err)
+		s.loginBody = s.prepareLoginSnapshot(b, s.usesFreshStart())
+		mailSource := replayLogin
+		if s.usesFreshStart() {
+			mailSource = nil // Never import captured mail into a fresh account.
+		}
+		if s.offlineAccount != nil {
+			s.loginBody, err = applyOfflineNickname(s.loginBody, s.offlineAccount.Nickname)
+			if err != nil {
+				return nil, fmt.Errorf("load offline nickname: %w", err)
 			}
 		}
-	}
-	if refreshed, err := s.refreshGachaAffordable(s.loginBody); err != nil {
-		s.log.Warn("gacha affordable refresh failed", "err", err)
-	} else if !bytes.Equal(refreshed, s.loginBody) {
-		s.loginBody = refreshed
-		if localLogin {
-			if err := s.writeLoginStateLocked(refreshed); err != nil {
-				return nil, fmt.Errorf("persist gacha affordable refresh: %w", err)
+		if repaired, changed, rerr := ensureMailModule(s.loginBody, mailSource); rerr != nil {
+			return nil, fmt.Errorf("restore mail module: %w", rerr)
+		} else if changed {
+			s.loginBody = repaired
+			if s.log != nil {
+				s.log.Info("mail module restored from replay")
 			}
 		}
-	}
-	// 开局 VIP：档案模块 #12 = LevelExp{1: level, 2: exp}；低于目标时抬到 VIP 17 / 624950 经验并落盘。
-	if vip, changed := applyStartVip(s.loginBody); changed {
-		s.loginBody = vip
-		if localLogin {
-			if err := s.writeLoginStateLocked(vip); err != nil {
-				return nil, fmt.Errorf("persist start vip: %w", err)
+		if synced, changed, serr := s.syncErosUnlocks(s.loginBody); serr != nil {
+			return nil, fmt.Errorf("normalize Eros state: %w", serr)
+		} else if changed {
+			s.loginBody = synced
+		}
+		if !bytes.Equal(b, s.loginBody) {
+			if err := s.writeLoginStateLocked(s.loginBody); err != nil {
+				return nil, fmt.Errorf("persist login state normalization: %w", err)
 			}
 		}
-		lv, exp := ProfileVip(vip)
-		s.log.Info("start vip applied", "level", lv, "exp", exp)
+	} else if s.usesFreshStart() {
+		if err == nil {
+			err = errors.New("empty login.proto")
+		}
+		return nil, fmt.Errorf("load active offline profile: %w", err)
 	}
 	if err := s.initToken(); err != nil {
 		return nil, err
 	}
 	if rewards, err := parseStageRewards(s.loginBody); err != nil {
-		s.log.Warn("stage reward table parse failed", "err", err)
+		if s.log != nil {
+			s.log.Warn("stage reward table parse failed", "err", err)
+		}
 	} else {
 		s.stageRewards = rewards
-		s.log.Info("stage reward table loaded", "stages", len(rewards))
+		if s.log != nil {
+			s.log.Info("stage reward table loaded", "stages", len(rewards))
+		}
 	}
 	return s, nil
+}
+
+func (s *Server) prepareLoginSnapshot(body []byte, fresh bool) []byte {
+	if synced, err := syncAllPoolBalances(body); err != nil {
+		if s.log != nil {
+			s.log.Warn("gacha pool balance sync failed", "err", err)
+		}
+	} else if !bytes.Equal(synced, body) {
+		body = synced
+	}
+	if refreshed, err := s.refreshGachaAffordable(body); err != nil {
+		if s.log != nil {
+			s.log.Warn("gacha affordable refresh failed", "err", err)
+		}
+	} else if !bytes.Equal(refreshed, body) {
+		body = refreshed
+	}
+	// 开局 VIP：档案模块 #12 = LevelExp{1: level, 2: exp}；低于目标时抬到 VIP 17 / 624950 经验并落盘。
+	if fresh {
+		return body
+	}
+	if vip, changed := applyStartVip(body); changed {
+		body = vip
+		lv, exp := ProfileVip(vip)
+		if s.log != nil {
+			s.log.Info("start vip applied", "level", lv, "exp", exp)
+		}
+	}
+	return body
 }
 
 // initToken 用抓到的 SDK access_token 现签一个外层 HS256 jwt，并写进 /login 响应的 #1 字段。
@@ -243,13 +311,16 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
+		// 蜜室状态必须先归一化并落盘，再做章节投影；否则下一次赠礼/播放
+		// 会从旧 loginBody 重新生成模块 22，把人物解锁和胶片前置条件回退。
+		if synced, changed, err := s.syncErosUnlocks(s.loginBody); err == nil && changed {
+			if err := s.writeLoginStateLocked(synced); err == nil {
+				s.loginBody = synced
+			}
+		}
 		body := s.loginBody
 		ids := s.clearedStageIDsLocked()
 		projected := projectLoginStageIDs(body, ids...)
-		// 蜜室（Eros）人物解锁按已拥有战装即时同步（已拥有但未解锁的人物在这里补齐）。
-		if synced, changed, err := s.syncErosUnlocks(projected); err == nil && changed {
-			projected = synced
-		}
 		s.mu.Unlock()
 		writeProto(w, projected)
 	})
@@ -284,7 +355,10 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, s.sdkLoginJSON)
 	})
 	mux.HandleFunc("/player", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, s.sdkPlayerJSON)
+		s.mu.Lock()
+		body := append([]byte(nil), s.sdkPlayerJSON...)
+		s.mu.Unlock()
+		writeJSON(w, body)
 	})
 	mux.HandleFunc("/purchase/v3/products_by_language", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.productsJSON)
@@ -329,6 +403,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/gacha/reward", s.handleGachaReward)
 	// 商店购买（E31）：凭证兑换箱等走 POST /shop/buy，按 /player/partial?proj=shops 的页内商品扣费发奖。
 	mux.HandleFunc("/shop/buy", s.handleShopBuy)
+	mux.HandleFunc("/v1/giftbox/redeem/", s.handleGiftboxRedeem)
 	// 货币兑换（ItemExchange 表，如 神之玉→梦之晶）：POST /player/exchange。
 	mux.HandleFunc("/player/exchange", s.handlePlayerExchange)
 	// 邮箱领取：POST /player/mailbox/redeem（repeated #1 = 邮件 id 列表）。
@@ -351,6 +426,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/player/partial", func(w http.ResponseWriter, r *http.Request) {
 		for _, proj := range r.URL.Query()["proj"] {
 			switch proj {
+			case "mailbox":
+				s.mu.Lock()
+				body, err := projectMailboxPartial(s.partialBody, s.loginBody)
+				s.mu.Unlock()
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				writeProto(w, body)
+				return
 			case "sign_ins":
 				if s.isSignedIn() && len(s.partialSignInAfterBody) > 0 {
 					writeProto(w, s.partialSignInAfterBody)
@@ -389,25 +474,18 @@ func (s *Server) Handler() http.Handler {
 		}
 		writeProto(w, body)
 	})
-	// 蜜室/角色胶片解锁（E25）：按路径后缀回放在线抓包响应，并把模块增量并入 /login 快照落盘，
-	// 重启后胶片仍为解锁态。
+	// 蜜室礼物使用与胶片播放（E25）：按实际香水数量更新当前模块 3/22，不合入旧回放模块。
 	mux.HandleFunc("/player/character/", func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
 		case strings.HasSuffix(p, "/eros/unlock"):
-			body := s.characterUnlockBody
-			if len(body) == 0 {
-				body = s.missionRewardBody
-			}
-			body = s.applyCharacterDelta(body)
-			s.log.Info("character film unlock", "path", p, "len", len(body))
-			writeProto(w, body)
+			s.handleErosUnlock(w, r, p)
 		case strings.HasSuffix(p, "/eros/play"):
-			body := s.characterErosPlayBody
-			if len(body) == 0 {
-				body = s.missionRewardBody
+			body, err := s.erosPlayDelta(p)
+			if err != nil {
+				writeErr(w, err)
+				return
 			}
-			body = s.applyCharacterDelta(body)
 			s.log.Info("character eros play", "path", p, "len", len(body))
 			writeProto(w, body)
 		case strings.HasSuffix(p, "/eros/check"):
@@ -555,10 +633,8 @@ func tutorialRawLen(v []byte) int {
 	return len(v)
 }
 
-// applyCharacterDelta 把蜜室胶片解锁/播放的「玩家模块增量」响应并入 /login 快照并落盘（E25），
-// 这样客户端重启重新 /login 后胶片仍是解锁态、解锁奖励也还在背包里。
-// 返回值是要回给客户端的增量：其中模块 2（档案）已换成快照当前值——回放增量里的 #2 是抓包当时的
-// 教程期账号态（Lv2 / VIP1），直接回给客户端会把大厅 UI 冲回新手态（2026-12-24 18:34 实测）。
+// applyCharacterDelta 把奖励类「玩家模块增量」响应并入 /login 快照并落盘，供签到等回放路由使用。
+// 返回值把模块 2 换成快照当前值——旧回放增量带有抓包时的教程期档案，不能直接回给客户端。
 func (s *Server) applyCharacterDelta(delta []byte) []byte {
 	if len(delta) == 0 {
 		return delta
@@ -809,7 +885,7 @@ func (s *Server) handleStorage(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		s.mu.Lock()
 		body := s.storageState
-		if body == nil {
+		if body == nil && !s.usesFreshStart() {
 			body = s.storageBody
 		}
 		s.mu.Unlock()
@@ -831,9 +907,9 @@ func (s *Server) handleStorage(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.storageState = mergeStorage(s.storageState, raw)
 		merged := s.storageState
+		s.saveState(merged)
 		s.mu.Unlock()
 		s.log.Info("storage put", "bytes", len(raw), "keys", storageKeySummary(raw, 400), "tutorial_len_after", tutorialRawLenFromState(merged))
-		s.saveState(merged)
 		writeProto(w, nil)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -866,6 +942,7 @@ func (s *Server) progressPath() string {
 }
 
 func (s *Server) loadProgress() {
+	s.cleared, s.cleared102, s.cleared103, s.signedIn, s.gachaCount = false, false, false, false, 0
 	s.stageStars = map[string]int{}
 	b, err := os.ReadFile(s.progressPath())
 	if err != nil || len(b) == 0 {

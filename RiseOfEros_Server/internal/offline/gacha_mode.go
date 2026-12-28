@@ -23,7 +23,12 @@ type gachaMode struct {
 
 const gachaModeFile = "gacha_modes.json"
 
-func (s *Server) gachaModePath() string { return filepath.Join(s.stateDir, gachaModeFile) }
+func (s *Server) gachaModePath() string {
+	if s.offlineStateRoot != "" {
+		return filepath.Join(s.offlineStateRoot, gachaModeFile)
+	}
+	return filepath.Join(s.stateDir, gachaModeFile)
+}
 
 // loadGachaModesLocked 读取 state/gacha_modes.json；文件缺失或损坏时退回空表（全默认模式）。
 func (s *Server) loadGachaModesLocked() {
@@ -56,7 +61,7 @@ func (s *Server) saveGachaModesLocked() error {
 		}
 		out[k] = v
 	}
-	if err := os.MkdirAll(s.stateDir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.gachaModePath()), 0o755); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(out, "", " ")

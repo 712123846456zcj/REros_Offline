@@ -94,7 +94,7 @@ func TestGachaSelectedUPWeight(t *testing.T) {
 	const n = 4000
 	hits := 0
 	for i := 0; i < n; i++ {
-		r := s.pickGachaReward(p, (float64(i)+0.5)/n, map[string]bool{})
+		r := s.pickGachaReward(p, (float64(i)+0.5)/n)
 		if r.id == "suit_Keleira_6" {
 			hits++
 		}

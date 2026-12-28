@@ -153,3 +153,65 @@ func TestAppendModuleDeltaIncludesEros(t *testing.T) {
 		t.Fatalf("delta missing eros module 22: %x", delta)
 	}
 }
+
+func TestSyncErosOwnedFilmAvailability(t *testing.T) {
+	rules, err := loadErosRules()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullMeta := pbwire.AppendBytes(nil, 1, []byte("ErosModeUnlockCriteria"))
+	fullMeta = pbwire.AppendBytes(fullMeta, 2, []byte(`{"CannotUnlockReason":"Requires owned suit"}`))
+	legacyMeta := pbwire.AppendBytes(nil, 2, []byte(`{"CannotUnlockReason":"Requires owned suit"}`))
+	cases := []struct {
+		name      string
+		ownedSuit string
+		canUnlock uint64
+		meta      []byte
+	}{
+		{"original locked film", "suit_Kart_7", 0, fullMeta},
+		{"legacy partially cleared metadata", "suit_Kart_7", 0, legacyMeta},
+		{"missing availability flag", "suit_Kart_7", 0, nil},
+		{"stale reason on available film", "suit_Kart_7", 1, legacyMeta},
+		{"already available", "suit_Kart_7", 1, nil},
+		{"matching suit unowned", "suit_Kart_1", 0, fullMeta},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const filmID = "suit_Kart_statue_8"
+			film := pbwire.AppendBytes(nil, 1, []byte(filmID))
+			film = pbwire.AppendUvarint(film, 2, 1234)
+			if tc.canUnlock > 0 {
+				film = pbwire.AppendUvarint(film, 4, tc.canUnlock)
+			}
+			film = pbwire.AppendBytes(film, 5, tc.meta)
+			film = pbwire.AppendBytes(film, 9, []byte("preserve unknown field"))
+			login := erosTestLogin(tc.ownedSuit, "character_Kart", map[string]uint64{"gold": 9000, "exp_eros_3": 7}, gachaEntry(filmID, film))
+			original := append([]byte(nil), login...)
+			s := &Server{eros: rules}
+			synced, _, err := s.syncErosUnlocks(login)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, films := erosTestCharacterState(t, synced, "character_Kart")
+			want := film
+			if tc.ownedSuit == "suit_Kart_7" {
+				want, _ = setVarintField(want, 4, 1)
+				want, _ = pbwire.ReplaceBytes(want, 5, nil)
+			}
+			if !bytes.Equal(films[filmID], want) {
+				t.Fatalf("film availability differs: got=%x want=%x", films[filmID], want)
+			}
+			for _, module := range []int{3, 5} {
+				if !bytes.Equal(loginModuleBlock(original, module), loginModuleBlock(synced, module)) {
+					t.Fatalf("unrelated module %d changed", module)
+				}
+			}
+			if !bytes.Equal(login, original) {
+				t.Fatal("input snapshot mutated")
+			}
+			if _, changed, err := s.syncErosUnlocks(synced); err != nil || changed {
+				t.Fatalf("second sync changed=%v err=%v", changed, err)
+			}
+		})
+	}
+}

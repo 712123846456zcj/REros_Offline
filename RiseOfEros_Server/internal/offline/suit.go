@@ -792,19 +792,30 @@ func (s *Server) handleBattleSuit(w http.ResponseWriter, r *http.Request) {
 	}
 	suitID, action := parts[0], parts[1]
 	switch action {
-	case "upgrade", "equip", "outfit", "awake":
+	case "upgrade", "equip", "outfit", "awake", "divinebond":
 	default:
 		// 其它养成操作暂未实现：保持旧行为（200 空响应），等客户端实测再补。
 		s.log.Info("battle suit action unimplemented", "suit", suitID, "action", action, "req_bytes", r.ContentLength)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	reqBody, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	reqBody, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if readErr != nil {
+		var sizeErr *http.MaxBytesError
+		if errors.As(readErr, &sizeErr) {
+			http.Error(w, "battle suit request too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "cannot read battle suit request", http.StatusBadRequest)
+		}
+		return
+	}
 	s.mu.Lock()
 	var delta []byte
 	var status int
 	var err error
 	switch action {
+	case "divinebond":
+		delta, status, err = s.commitBattleSuitDivineBondLocked(suitID, reqBody)
 	case "awake":
 		delta, status, err = s.commitBattleSuitAwakeLocked(suitID, reqBody)
 	case "equip":

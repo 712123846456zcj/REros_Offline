@@ -35,7 +35,7 @@ func TestDuplicateSuitInscription(t *testing.T) {
 	} {
 		state := pbwire.AppendBytes(nil, 5, gachaEntry("Rank", []byte(c.rank)))
 		state = pbwire.AppendBytes(state, 5, gachaEntry("Rarity", []byte(c.currentRarity)))
-		id, qty, err := s.duplicateSuitInscription(c.suit, state)
+		id, qty, err := s.duplicateSuitInscription(c.suit, state, suitEnergyPerDup)
 		if id != c.wantID || qty != c.wantQty || (err != nil) != (c.wantQty == 0) {
 			t.Errorf("%s Rank=%s Rarity=%s: got %q x%d, %v; want %q x%d", c.suit, c.rank, c.currentRarity, id, qty, err, c.wantID, c.wantQty)
 		}
@@ -118,13 +118,13 @@ func TestGachaDuplicateSuitConvertsToInscription(t *testing.T) {
 
 	suitEnergy, charEnergy := suitEnergyID(target), suitCharacterEnergyID(target)
 	suitBefore, charBefore := invCount(t, s.loginBody, suitEnergy), invCount(t, s.loginBody, charEnergy)
-	checkDuplicateRecords(draw(), suitEnergy, 10, 9)
+	checkDuplicateRecords(draw(), suitEnergy, 100, 9)
 	top, blocks, mod, idx, state := loadState(s.loginBody)
 	if rank := suitCustomDataValue(state, "Rank"); rank != "0" {
 		t.Fatalf("first ten draws changed Rank to %q, want 0", rank)
 	}
-	if got := invCount(t, s.loginBody, suitEnergy); got != suitBefore+90 {
-		t.Fatalf("first ten draws: suit inscriptions=%d, want %d", got, suitBefore+90)
+	if got := invCount(t, s.loginBody, suitEnergy); got != suitBefore+900 {
+		t.Fatalf("first ten draws: suit inscriptions=%d, want %d", got, suitBefore+900)
 	}
 	if got := invCount(t, s.loginBody, charEnergy); got != charBefore {
 		t.Fatalf("first ten draws: character inscriptions=%d, want %d", got, charBefore)
@@ -160,8 +160,8 @@ func TestGachaDuplicateSuitConvertsToInscription(t *testing.T) {
 		if got := invCount(t, login, charEnergy); got != charBefore+30 {
 			t.Fatalf("max-rank ten draws: character inscriptions=%d, want %d", got, charBefore+30)
 		}
-		if got := invCount(t, login, suitEnergy); got != suitBefore+90 {
-			t.Fatalf("max-rank ten draws: suit inscriptions=%d, want %d", got, suitBefore+90)
+		if got := invCount(t, login, suitEnergy); got != suitBefore+900 {
+			t.Fatalf("max-rank ten draws: suit inscriptions=%d, want %d", got, suitBefore+900)
 		}
 	}
 	checkSaved(s.loginBody)

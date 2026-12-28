@@ -262,7 +262,7 @@ func (s *Server) commitShopBuyLocked(reqBody []byte, now uint64) ([]byte, int, e
 				id := rw.ID
 				if st, dup := suitStates[id]; dup {
 					// 重复角色：自动折算为铭印进背包。
-					itemID, qty, err := s.duplicateSuitInscription(id, st)
+					itemID, qty, err := s.duplicateSuitInscription(id, st, suitEnergyPerDup)
 					if err != nil {
 						return nil, http.StatusServiceUnavailable, err
 					}

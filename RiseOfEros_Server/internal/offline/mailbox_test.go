@@ -1,6 +1,7 @@
 package offline
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -207,4 +208,141 @@ func TestMailboxDeleteRead(t *testing.T) {
 	if _, status, err := s.commitMailboxDeleteLocked(); err != nil || status != http.StatusOK {
 		t.Fatalf("second delete status=%d err=%v", status, err)
 	}
+}
+
+func TestEnsureMailModuleRestoresMissingState(t *testing.T) {
+	s := gachaFixture(t)
+	top, blocks, err := splitBlk2(s.loginBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filtered := make([]pbwire.Field, 0, len(blocks))
+	for _, block := range blocks {
+		if block.Num != 2 || block.Wire != 2 {
+			filtered = append(filtered, block)
+			continue
+		}
+		fields, err := pbwire.Decode(block.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hasMailModule := false
+		for _, field := range fields {
+			if field.Num == 10 && field.Wire == 2 {
+				hasMailModule = true
+				break
+			}
+		}
+		if !hasMailModule {
+			filtered = append(filtered, block)
+		}
+	}
+	loginWithoutMail := rebuildBlk2(top, filtered)
+	if _, err := Mails(loginWithoutMail); err == nil {
+		t.Fatal("mail read unexpectedly succeeded before module migration")
+	}
+	repaired, changed, err := ensureMailModule(loginWithoutMail, s.loginBody)
+	if err != nil || !changed {
+		t.Fatalf("ensureMailModule changed=%v err=%v", changed, err)
+	}
+	if _, err := Mails(repaired); err != nil {
+		t.Fatalf("mail read after migration: %v", err)
+	}
+	withMail, mail, err := AddMail(repaired, "GM migration test", "body", []MailItem{{ID: "gem", Type: "Gem", Count: 1}}, 7)
+	if err != nil {
+		t.Fatalf("mail send after migration: %v", err)
+	}
+	mails, err := Mails(withMail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, item := range mails {
+		if item.ID == mail.ID && item.Title == mail.Title {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("new mail missing after migration")
+	}
+	if again, changed, err := ensureMailModule(repaired, s.loginBody); err != nil || changed || !bytes.Equal(again, repaired) {
+		t.Fatalf("second migration changed=%v err=%v", changed, err)
+	}
+}
+
+func TestProjectMailboxPartialUsesCurrentLogin(t *testing.T) {
+	s := gachaFixture(t)
+	updated, mail, err := AddMail(s.loginBody, "live projection", "immediate", nil, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(s.partialBody, []byte(mail.ID)) {
+		t.Fatal("static partial unexpectedly contains newly added mail")
+	}
+	projected, err := projectMailboxPartial(s.partialBody, updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(projected, []byte(mail.ID)) {
+		t.Fatal("mailbox partial omitted current mail")
+	}
+
+	s.loginBody = updated
+	req := httptest.NewRequest(http.MethodGet, "/player/partial?proj=mailbox", nil)
+	res := httptest.NewRecorder()
+	s.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("mailbox partial status=%d body=%s", res.Code, res.Body.String())
+	}
+	if !bytes.Contains(res.Body.Bytes(), []byte(mail.ID)) {
+		t.Fatal("mailbox route did not return current mail")
+	}
+}
+
+func TestAddMailDoesNotInheritClaimedState(t *testing.T) {
+	s := gachaFixture(t)
+	first, _, err := AddMail(s.loginBody, "first", "body", []MailItem{{ID: "gem", Type: "Gem", Count: 1}}, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, firstBlocks, err := splitBlk2(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstIdx := findMailBlock(firstBlocks)
+	fieldIdx, entries, err := mailEntriesField(firstBlocks, firstIdx)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("first mail missing: %v", err)
+	}
+	entries[0].Data = markMailClaimed(entries[0].Data)
+	fs, err := blockFields(firstBlocks, firstIdx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs[fieldIdx].Data = encodeFields(entries)
+	if err := setBlockFields(firstBlocks, firstIdx, fs); err != nil {
+		t.Fatal(err)
+	}
+	claimedLogin := rebuildBlk2(top, firstBlocks)
+
+	second, secondMail, err := AddMail(claimedLogin, "second", "body", []MailItem{{ID: "break_through_offense_0", Type: "BattleSuitBreakThrough", Count: 1}}, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mailClaimed(mailEntryRaw(t, second, secondMail.ID)) || mailRead(mailEntryRaw(t, second, secondMail.ID)) {
+		t.Fatal("new mail inherited claimed/read state")
+	}
+	parsed, err := Mails(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mail := range parsed {
+		if mail.ID == secondMail.ID {
+			if len(mail.Items) != 1 || mail.Items[0].ID != "break_through_offense_0" || mail.Items[0].Type != "BattleSuitBreakThrough" {
+				t.Fatalf("new mail attachment = %#v", mail.Items)
+			}
+			return
+		}
+	}
+	t.Fatal("second mail missing")
 }

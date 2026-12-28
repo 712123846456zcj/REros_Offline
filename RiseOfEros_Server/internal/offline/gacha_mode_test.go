@@ -161,12 +161,12 @@ func TestGachaModePickSSRDraw(t *testing.T) {
 		if protoStringField(real, 1) != suitEnergyID(target) || protoStringField(real, 2) != suitEnergyKind {
 			t.Fatalf("record %d real item=%s/%s, want %s/%s", i, protoStringField(real, 1), protoStringField(real, 2), suitEnergyID(target), suitEnergyKind)
 		}
-		if protoVarintField(real, 3) != suitEnergyPerDup {
-			t.Fatalf("record %d real qty=%d, want %d", i, protoVarintField(real, 3), suitEnergyPerDup)
+		if protoVarintField(real, 3) != gachaSuitEnergyPerDup {
+			t.Fatalf("record %d real qty=%d, want %d", i, protoVarintField(real, 3), gachaSuitEnergyPerDup)
 		}
 	}
-	if got := invCount(t, s.loginBody, suitEnergyID(target)); got != 10*suitEnergyPerDup {
-		t.Fatalf("inscription after ten dup draws = %d, want %d", got, 10*suitEnergyPerDup)
+	if got := invCount(t, s.loginBody, suitEnergyID(target)); got != 10*gachaSuitEnergyPerDup {
+		t.Fatalf("inscription after ten dup draws = %d, want %d", got, 10*gachaSuitEnergyPerDup)
 	}
 }
 

@@ -10,9 +10,10 @@ import (
 // BattleSuitInfo 的 EnergyId/EnergyQty（未满阶）或 CharacterEnergyId/CharacterEnergyQty（满阶）。
 // 静态量和适用范围见 docs/evidence/2026-12-25-战装觉醒与铭印静态表核对.md。
 const (
-	suitEnergyKind    = "BattleSuitEnergy"
-	suitEnergyPerDup  = 10
-	suitMaxAwakenRank = 6
+	suitEnergyKind        = "BattleSuitEnergy"
+	suitEnergyPerDup      = 10
+	gachaSuitEnergyPerDup = 100
+	suitMaxAwakenRank     = 6
 )
 
 // suitCharacterEnergyOverride 记录 BattleSuitInfo 中 CharacterEnergyId 与战装后缀首段不一致的 6 个特例。
@@ -48,10 +49,10 @@ func suitCharacterEnergyID(suitID string) string {
 }
 
 // duplicateSuitInscription 按已有战装的 Rank 选择铭印，不使用实例当前的 Rarity。
-func (s *Server) duplicateSuitInscription(suitID string, ownedState []byte) (string, uint64, error) {
+func (s *Server) duplicateSuitInscription(suitID string, ownedState []byte, dedicatedQty uint64) (string, uint64, error) {
 	rank, _ := strconv.Atoi(suitCustomDataValue(ownedState, "Rank"))
 	if rank < suitMaxAwakenRank {
-		return suitEnergyID(suitID), suitEnergyPerDup, nil
+		return suitEnergyID(suitID), dedicatedQty, nil
 	}
 	// items.csv 的战装 rarity 来自 BattleSuitInfo.InitRarity。
 	// 表中所有战装的 CharacterEnergyQty 都等于 InitRarity+1；当前 Rarity 不是该列。
@@ -117,7 +118,7 @@ func (s *Server) FixDuplicateBattleSuits() (int, error) {
 			out = appendField(out, e)
 			continue
 		}
-		itemID, qty, err := s.duplicateSuitInscription(id, seen[id])
+		itemID, qty, err := s.duplicateSuitInscription(id, seen[id], suitEnergyPerDup)
 		if err != nil {
 			return 0, err
 		}

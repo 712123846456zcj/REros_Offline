@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -84,6 +85,10 @@ func (s *Server) GMHandler() http.Handler {
 	mux.HandleFunc("/api/storage", s.gmStorage)
 	mux.HandleFunc("/api/gacha/modes", s.gmGachaModes)
 	mux.HandleFunc("/api/gacha/mode", s.gmSetGachaMode)
+	mux.HandleFunc("/api/offline/account", s.gmOfflineAccount)
+	mux.HandleFunc("/api/offline/account/register", s.gmOfflineAccountRegister)
+	mux.HandleFunc("/api/offline/account/login", s.gmOfflineAccountLogin)
+	mux.HandleFunc("/api/offline/account/nickname", s.gmOfflineAccountNickname)
 	return mux
 }
 
@@ -249,23 +254,31 @@ func (s *Server) gmAddMail(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Title) == "" {
 		req.Title = "GM 邮件"
 	}
+	s.mu.Lock()
+	itemTypes := make(map[string]string, len(s.items))
+	for _, item := range s.items {
+		itemTypes[item.ID] = item.Type
+	}
+	s.mu.Unlock()
 	for i := range req.Items {
+		if req.Items[i].ID == "" {
+			writeErr(w, errors.New("mail attachment id required"))
+			return
+		}
+		knownType, known := itemTypes[req.Items[i].ID]
+		if !known {
+			writeErr(w, fmt.Errorf("mail attachment item %q not found in item table", req.Items[i].ID))
+			return
+		}
 		if req.Items[i].Type == "" {
-			s.mu.Lock()
-			for _, it := range s.items {
-				if it.ID == req.Items[i].ID {
-					req.Items[i].Type = it.Type
-					break
-				}
-			}
-			s.mu.Unlock()
+			req.Items[i].Type = knownType
 		}
 		if req.Items[i].Count == 0 {
 			req.Items[i].Count = 1
 		}
 	}
 	s.mu.Lock()
-	newLogin, m, err := AddMail(s.loginBody, req.Title, req.Body, req.Items, req.ExpireDays)
+	newLogin, m, err := addMail(s.loginBody, s.offlineMailTemplate, req.Title, req.Body, req.Items, req.ExpireDays)
 	if err != nil {
 		s.mu.Unlock()
 		writeErr(w, err)
@@ -709,6 +722,9 @@ function renderAttach(){
   box.innerHTML=attach.map(function(a){return '<span class="att">'+esc(a.id)+' × '+a.count+'</span>'}).join('');
 }
 async function sendMail(){
+  // 输入框里还留着物品 id 时，发送前自动加入附件，避免只填不点“添加附件”而发出空邮件。
+  var pending=document.getElementById('aitem').value.trim();
+  if(pending){ addAttach(); }
   var r=await fetch('/api/mail',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:document.getElementById('mtitle').value,body:document.getElementById('mbody').value,expire_days:parseInt(document.getElementById('mexp').value),items:attach})});
   var j=await r.json();
   if(j.ok){toast('已发送，邮件 id '+j.mail.id);attach=[];renderAttach();loadMails()}else{toast('失败: '+j.error)}
@@ -787,3 +803,86 @@ async function delGachaMode(pool){
 </body>
 </html>
 `
+
+func (s *Server) gmOfflineAccount(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.mu.Lock()
+		account, ok := s.offlineAccountSnapshotLocked()
+		accounts := s.offlineAccountListLocked()
+		s.mu.Unlock()
+		writeJSONObj(w, map[string]any{"ok": true, "guest": !ok, "account": publicOfflineAccount(account, ok), "accounts": accounts, "fresh_registration": len(s.offlineStarterLogin) > 0})
+		return
+	}
+	w.Header().Set("Allow", "GET")
+	w.WriteHeader(http.StatusMethodNotAllowed)
+}
+
+func (s *Server) gmOfflineAccountRegister(w http.ResponseWriter, r *http.Request) {
+	s.gmOfflineAccountAction(w, r, "register")
+}
+
+func (s *Server) gmOfflineAccountLogin(w http.ResponseWriter, r *http.Request) {
+	s.gmOfflineAccountAction(w, r, "login")
+}
+
+func (s *Server) gmOfflineAccountNickname(w http.ResponseWriter, r *http.Request) {
+	s.gmOfflineAccountAction(w, r, "nickname")
+}
+
+func (s *Server) gmOfflineAccountAction(w http.ResponseWriter, r *http.Request, action string) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Nickname string `json:"nickname"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeErr(w, fmt.Errorf("offline account: invalid request: %w", err))
+		return
+	}
+	account, err := s.runOfflineAccountAction(action, req)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errOfflineAccountExists) {
+			status = http.StatusConflict
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSONObj(w, map[string]any{"ok": true, "guest": false, "account": account})
+}
+
+func (s *Server) runOfflineAccountAction(action string, req struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Nickname string `json:"nickname"`
+}) (offlineAccountState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var account offlineAccountState
+	var err error
+	switch action {
+	case "register":
+		account, err = s.registerOfflineAccountLocked(req.Username, req.Password, req.Nickname)
+	case "login":
+		account, err = s.loginOfflineAccountLocked(req.Username, req.Password)
+	case "nickname":
+		account, err = s.updateOfflineNicknameLocked(req.Username, req.Password, req.Nickname)
+	default:
+		err = errors.New("unknown offline account action")
+	}
+	if err != nil {
+		return offlineAccountState{}, err
+	}
+	if s.log != nil {
+		s.log.Info("offline account action", "action", action, "username", account.Username, "user_facing_id", account.UserFacingID)
+	}
+	account.PasswordSalt = ""
+	account.PasswordHash = ""
+	return account, nil
+}

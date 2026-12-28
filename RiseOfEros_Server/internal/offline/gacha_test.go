@@ -295,7 +295,7 @@ func TestGachaPityForcesHighRarity(t *testing.T) {
 		}
 	}
 	for _, d := range []float64{0.0, 0.01, 0.3, 0.5, 0.99} {
-		r := s.pickGachaReward(p, d, map[string]bool{})
+		r := s.pickGachaReward(p, d)
 		if s.rewardLevel(r.id, r.kind) != 2 {
 			t.Fatalf("draw=%.2f picked %s(%s) level=%d, want SSR(2)", d, r.id, r.kind, s.rewardLevel(r.id, r.kind))
 		}
@@ -318,6 +318,117 @@ func TestGachaPityForcesHighRarity(t *testing.T) {
 	p2.updateGachaPromises("BattleSuit", 2)
 	if p2.promises[0].remain != p2.promises[0].total || p2.promises[1].remain != p2.promises[1].total {
 		t.Fatalf("SSR hit should reset both promises: %+v / %+v", p2.promises[0], p2.promises[1])
+	}
+}
+
+func TestGachaDefaultOwnedSSRStillDrawsAndSettles(t *testing.T) {
+	s := gachaFixture(t)
+	giveAllGachaCurrency(t, s)
+	pool := poolOf(t, s.loginBody, residentPool)
+	top, blocks, err := splitBlk2(s.loginBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, _, suits, err := loginModule(blocks, 5)
+	if err != nil || idx < 0 {
+		t.Fatalf("suit module: %v", err)
+	}
+	suits = bytes.Clone(suits) // The decoded field aliases the full login snapshot.
+	owned := ownedSuitStates(suits)
+	ssr := make(map[string]bool)
+	hasUnownedLower := false
+	for _, r := range pool.effectiveRewards() {
+		if r.kind != "BattleSuit" || r.weight <= 0 {
+			continue
+		}
+		if s.rewardLevel(r.id, r.kind) != 2 {
+			if owned[r.id] == nil {
+				hasUnownedLower = true
+			}
+			continue
+		}
+		if ssr[r.id] {
+			continue
+		}
+		ssr[r.id] = true
+		if owned[r.id] != nil {
+			continue
+		}
+		state, _, err := makeGachaInstance(s.gachaPlay2Body, r, r.id, "2", 1700000000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		suits = pbwire.AppendBytes(suits, 1, gachaEntry(r.id, state))
+	}
+	if len(ssr) == 0 || !hasUnownedLower {
+		t.Fatal("fixture needs SSR and an unowned lower-rarity suit")
+	}
+	blocks, err = setLoginModule(blocks, idx, 5, suits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.loginBody = rebuildBlk2(top, blocks)
+	// First verify the normal lottery still includes SSRs even with no new SSR to award.
+	hit := false
+	for x := 0; x < 1000; x++ {
+		r := s.pickGachaReward(pool, (float64(x)+0.5)/1000)
+		if ssr[r.id] {
+			hit = true
+			break
+		}
+	}
+	if !hit {
+		t.Fatal("ordinary rolls no longer include SSR")
+	}
+	// Force the next SSR promise, leaving all lower rewards and weights untouched.
+	for i, pr := range pool.promises {
+		if pr.level == 2 {
+			pr.remain = 1
+			pool.fields[pool.promiseAt[i]].Data = encodeGachaPromise(pr)
+		}
+	}
+	idx, _, module, err := loginModule(blocks, 6)
+	if err != nil || idx < 0 {
+		t.Fatalf("gacha module: %v", err)
+	}
+	entries, err := pbwire.Decode(module)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, e := range entries {
+		if e.Num == 1 && e.Wire == 2 && protoStringField(e.Data, 1) == residentPool {
+			entries[i].Data = gachaEntry(residentPool, encodeFields(pool.fields))
+		}
+	}
+	blocks, err = setLoginModule(blocks, idx, 6, encodeFields(entries))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.loginBody = rebuildBlk2(top, blocks)
+	before := s.loginBody
+	delta, status, err := s.commitGachaDrawLocked(residentPool, residentUnit, func() float64 { return 0.5 })
+	if status != http.StatusOK || err != nil {
+		t.Fatalf("draw=%d, %v", status, err)
+	}
+	records := drawRecords(t, delta)
+	if len(records) != 1 || !ssr[records[0].id] {
+		t.Fatalf("owned SSR pity result=%v", records)
+	}
+	id := records[0].id
+	expectedID, qty, err := s.duplicateSuitInscription(id, ownedSuitStates(suits)[id], gachaSuitEnergyPerDup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := invCount(t, s.loginBody, expectedID) - invCount(t, before, expectedID); got != qty {
+		t.Fatalf("awaken inscription gain=%d, want %d", got, qty)
+	}
+	if !bytes.Equal(loginModuleBlock(s.loginBody, 5), loginModuleBlock(before, 5)) {
+		t.Fatal("duplicate changed an owned suit, its rank or rarity")
+	}
+	for _, pr := range poolOf(t, s.loginBody, residentPool).promises {
+		if pr.level == 2 && pr.remain != pr.total {
+			t.Fatalf("SSR promise did not reset: %+v", pr)
+		}
 	}
 }
 
