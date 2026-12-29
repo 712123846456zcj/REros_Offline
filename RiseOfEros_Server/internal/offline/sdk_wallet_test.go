@@ -73,6 +73,22 @@ func TestSDKWalletInvalidBalances(t *testing.T) {
 	}
 }
 
+func TestServiceTokenReturnsSDKLoginResult(t *testing.T) {
+	s := passFixture(t, false)
+	s.sdkLoginJSON = []byte(`{"access_token":"offline","expires_in":86399,"refresh_token":"refresh","token_type":"Bearer"}`)
+	h := s.Handler()
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/service/token", strings.NewReader(`{"service_token":"secret"}`))
+	r.RemoteAddr = "127.0.0.1:51000"
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), `"access_token":"offline"`) {
+		t.Fatalf("body = %q", w.Body.String())
+	}
+}
+
 func TestSDKWalletLocalAndPrivate(t *testing.T) {
 	s := passFixture(t, false)
 	var log bytes.Buffer
@@ -86,6 +102,7 @@ func TestSDKWalletLocalAndPrivate(t *testing.T) {
 		{http.MethodPost, sdkWalletPath, "[::1]:51000", http.StatusMethodNotAllowed},
 		{http.MethodGet, sdkWalletPath, "[::1]:51000", http.StatusServiceUnavailable},
 		{http.MethodPost, "/account/v2/erolabs/login", "[::1]:51000", http.StatusOK},
+		{http.MethodPost, "/service/token", "[::1]:51000", http.StatusOK},
 		{http.MethodGet, "/player", "[::1]:51000", http.StatusOK},
 		{http.MethodGet, "/purchase/v3/erolabs/orders/unfinished", "[::1]:51000", http.StatusOK},
 	} {

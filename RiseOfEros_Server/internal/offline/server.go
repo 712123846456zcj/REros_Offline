@@ -420,6 +420,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/global_storage", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.globalJSON)
 	})
+	mux.HandleFunc("/service/token", func(w http.ResponseWriter, r *http.Request) {
+		// 断网/已有登录模型时 PassKit 会刷新服务令牌；原先落到根路由空 200，
+		// 客户端拿不到 TokenResult 会在 ToPassKitLoginResult 触发 NullReferenceException。
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		s.log.Info("service token request", "method", r.Method, "req_bytes", len(body))
+		writeJSON(w, s.sdkLoginJSON)
+	})
 	mux.HandleFunc("/account/v2/erolabs/login", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.sdkLoginJSON)
 	})
