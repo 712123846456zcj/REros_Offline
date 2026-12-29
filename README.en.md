@@ -12,13 +12,16 @@ A free, open-source community project that lets the original Rise of Eros client
 
 ## Download and play
 
-**Windows x64 PC only. The client is about 35 GB. Not a mobile version. Really, not a mobile version—the screen is too small, so we didn't make one.**
+**Windows x64 PC only. The full bundle is about 34 GB. Not a mobile version. Really, not a mobile version—the screen is too small, so we didn't make one.**
 
-The first bundled release is in preparation. Once published, get it from [Releases](https://github.com/712123846456zcj/REros_Offline/releases). The small bundle contains the **offline launcher, compiled server, client patch, and a quick-start guide**. You will need to obtain the roughly 35 GB original client archive separately; it is not included.
+- [GitHub Releases v0.1.0](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.0): lightweight release without the original client files.
+- [Baidu Pan (code: udv2)](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2): `RiseOfEros_Offline_0.1.0_windows-x64_full.zip` is the full bundle (original client included). The `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip` in the same folder is the **offline patch** required for true offline play.
 
-1. Extract the bundle and original client separately. Keep `RiseOfEros_client`, `RiseOfEros_Server`, and the launcher together in one folder with an English path, then apply the client patch as described in the included guide.
+Apply the offline patch by closing the game and launcher, then extracting every file/folder in the patch into the bundle root and overwriting existing files. On the first **Play** click, the launcher copies the roughly 4.3 GB `offline_cache` into `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros` before starting the client. Keep `offline_cache` in the bundle root: if the local cache is cleared, it will be needed again.
+
+1. Extract the bundle and keep `RiseOfEros_client`, `RiseOfEros_Server`, and the launcher in one folder with an English path. If you use the lightweight release, supply the original client and apply the patch first; full-bundle users should then overlay the offline patch.
 2. Open `RiseOfEros.OfflineLauncher.exe` and create or sign in to a local account.
-3. Click **Play** to start both the local server and the client. No terminal is needed. Keep the server's data directory to preserve your saves.
+3. Click **Play** to start both the local server and the client. No terminal is needed. Keep the server's data directory to preserve your saves. The launcher's **Stop server** button shuts down only the local server.
 
 ## Build and configure
 

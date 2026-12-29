@@ -597,7 +597,16 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"code":0,"message":"ok"}`))
 	})
+	// 离线启动时客户端先请求 cdn-aussetzen-heros.pinkcore.net 获取下载域名；
+	// 该请求发生在登录前，必须由本地服务返回与原站一致的最小 JSON。
+	mux.HandleFunc("/__offline/cdn_root", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{\n    \"cdn_domain\": \"https://heros-download.pinkcore.net\"\n}\n"))
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if s.serveOfflineCDN(w, r) {
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

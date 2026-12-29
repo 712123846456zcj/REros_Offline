@@ -12,13 +12,16 @@ Rise of Eros（慾神幻想）的免費開源社群離線專案。使用原版�
 
 ## 下載與啟動
 
-**僅支援 Windows x64 PC。客戶端約 35 GB。不是手機版，真的不是——手機螢幕太小，操作不方便，所以沒做。**
+**僅支援 Windows x64 PC。完整整合包約 34 GB。不是手機版，真的不是——手機螢幕太小，操作不方便，所以沒做。**
 
-首個整合發行版正在準備，發布後請到 [Releases](https://github.com/712123846456zcj/REros_Offline/releases) 下載。輕量發行包內含**離線啟動器、編譯完成的伺服器、客戶端補丁與簡明說明書**。約 35 GB 的原版客戶端壓縮檔需另行準備，不包含在發行包內。
+- [GitHub Releases v0.1.0](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.0)：輕量發行包，不含原版客戶端，適合已自行準備客戶端檔案的玩家。
+- [百度網盤（提取碼 udv2）](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2)：`RiseOfEros_Offline_0.1.0_windows-x64_full.zip` 是完整整合包（已含原版客戶端）；同目錄的 `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip` 是**斷網離線補丁**，必須覆蓋安裝到整合包根目錄才能完全離線遊玩。
 
-1. 分別解壓縮發行包與原版客戶端，將 `RiseOfEros_client`、`RiseOfEros_Server` 和啟動器放在同一個英文路徑下，並依包內說明套用客戶端補丁。
+離線補丁安裝：先關閉遊戲和啟動器，把補丁壓縮檔內所有資料夾/檔案解壓縮到整合包根目錄並覆蓋同名檔案。首次按「進入遊戲」時，啟動器會自動把約 4.3 GB 的 `offline_cache` 複製到 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros`，複製完成後再啟動客戶端；之後斷網也能進入遊戲。請保留整合包根目錄下的 `offline_cache`，清理快取後還會再次用到。
+
+1. 解壓縮後可得到 `RiseOfEros_client`、`RiseOfEros_Server` 和啟動器等檔案，放在同一英文路徑下；如使用輕量包，請先補齊原版客戶端並套用補丁。完整包玩家請再覆蓋上述離線補丁。
 2. 開啟 `RiseOfEros.OfflineLauncher.exe`，建立本機帳號或登入。
-3. 按「進入遊戲」，啟動器會一鍵啟動本機伺服器和客戶端，無須手動開啟終端機。保留伺服器資料目錄即可保留本機存檔。
+3. 按「進入遊戲」，啟動器會一鍵啟動本機伺服器和客戶端，無須手動開啟終端機。保留伺服器資料目錄即可保留本機存檔。啟動器上的「停止服務」按鈕可單獨關閉本機伺服器。
 
 ## 開發與設定
 
