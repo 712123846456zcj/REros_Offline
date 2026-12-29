@@ -345,7 +345,54 @@ func (s *Server) newOfflineLogin() ([]byte, error) {
 	if findMailBlock(blocks) < 0 {
 		return nil, errors.New("新手起始快照缺少空邮箱所需元数据")
 	}
-	return s.prepareLoginSnapshot(rebuildBlk2(top, blocks), true), nil
+	login := rebuildBlk2(top, blocks)
+	// Only account creation uses this path. Keep profile-only templates valid.
+	if findInventoryBlock(blocks) >= 0 {
+		for _, gift := range []shopItem{{"diamond", "Diamond", 10000}, {"gem", "Gem", 10000}, {"gold", "Gold", 100000}} {
+			login, _, err = GiveItem(login, gift.ID, gift.Kind, int64(gift.Count))
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(loginModuleBlock(login, passModule)) > 0 {
+		p, err := readPassSnapshot(login)
+		if err != nil {
+			return nil, err
+		}
+		p.event = setPassVarint(p.event, 9, 1)
+		login, err = p.unlockLevels(0, missionValue(p.event, 5)*uint64(len(pass026Levels)))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return s.prepareLoginSnapshot(login, true), nil
+}
+
+func (s *Server) projectReplayNickname(delta []byte) []byte {
+	s.mu.Lock()
+	account := s.offlineAccount
+	s.mu.Unlock()
+	return projectReplayNickname(delta, account)
+}
+
+// Keep tutorial EXP and unlocks from the replay, but never its display name.
+func projectReplayNickname(delta []byte, account *offlineAccountState) []byte {
+	if account == nil || account.Nickname == "" {
+		return delta
+	}
+	out, _ := rewriteProjectionChildren(delta, 2, func(block []byte) ([]byte, bool) {
+		profile := gachaBytes(block, 2)
+		if len(profile) == 0 {
+			return block, false
+		}
+		updated, ok := pbwire.ReplaceBytes(profile, 4, []byte(account.Nickname))
+		if !ok {
+			return block, false
+		}
+		return pbwire.ReplaceBytes(block, 2, updated)
+	})
+	return out
 }
 
 func applyOfflineNickname(login []byte, nickname string) ([]byte, error) {
@@ -381,6 +428,10 @@ func (s *Server) activateOfflineAccountLocked(account offlineAccountState, accou
 	switch {
 	case create:
 		nextLogin, err = s.newOfflineLogin()
+		nextStorage = freshAccountTutorialStorage()
+		if len(nextStorage) == 0 && err == nil {
+			err = errors.New("无法初始化新档教学状态")
+		}
 	case oldID == account.ID:
 		nextLogin, nextStorage = s.loginBody, s.storageState
 	default:
@@ -397,6 +448,17 @@ func (s *Server) activateOfflineAccountLocked(account offlineAccountState, accou
 	}
 	if err != nil {
 		return fmt.Errorf("读取离线存档: %w", err)
+	}
+	if !create {
+		if migrated, changed := completeBlockedErosTutorial(nextStorage); changed {
+			if err := writeAtomicFile(targetDir, filepath.Join(targetDir, "storage.proto"), migrated); err != nil {
+				return fmt.Errorf("persist Eros tutorial skip flag: %w", err)
+			}
+			nextStorage = migrated
+			if s.log != nil {
+				s.log.Info("skipped incomplete Eros tutorial on account activation", "account", account.ID)
+			}
+		}
 	}
 	nextLogin, err = applyOfflineNickname(nextLogin, account.Nickname)
 	if err != nil {
@@ -424,6 +486,12 @@ func (s *Server) activateOfflineAccountLocked(account offlineAccountState, accou
 		if err := writeAtomicFile(targetDir, loginPath, nextLogin); err != nil {
 			_ = os.Remove(targetDir)
 			return err
+		}
+		if len(nextStorage) > 0 {
+			if err := writeAtomicFile(targetDir, filepath.Join(targetDir, "storage.proto"), nextStorage); err != nil {
+				_ = os.RemoveAll(targetDir)
+				return err
+			}
 		}
 	}
 	if err := s.saveOfflineAccountsLocked(account.ID, s.offlinePrimaryID, accounts); err != nil {

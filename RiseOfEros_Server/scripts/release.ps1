@@ -35,6 +35,11 @@ function New-Package {
     & go build -trimpath -ldflags "-s -w -X main.version=$Version" -o $bin .\cmd\riseofeseros
     if ($LASTEXITCODE -ne 0) { throw "go build failed (windows/amd64): $LASTEXITCODE" }
 
+    # 同步一份到 bin\，避免手工部署时误用上一次构建残留的旧 exe。
+    $localBinDir = Join-Path $ServerDir 'bin'
+    if (-not (Test-Path $localBinDir)) { New-Item -ItemType Directory -Force $localBinDir | Out-Null }
+    Copy-Item $bin (Join-Path $localBinDir 'riseofeseros.exe') -Force
+
     Copy-Item (Join-Path $ServerDir 'configs\config.json') (Join-Path $stage 'config.json')
     Copy-Item (Join-Path $RepoRoot 'README.md') (Join-Path $stage 'README.md')
 

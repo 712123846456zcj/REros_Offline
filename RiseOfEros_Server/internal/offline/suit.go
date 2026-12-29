@@ -416,6 +416,32 @@ func syncSuitSlotMirror(kv map[string]string, key, uid string) bool {
 	return true
 }
 
+// normalizeSuitSlots synchronizes captured template keys with the keys read by the client.
+func normalizeSuitSlots(kv map[string]string) bool {
+	changed := false
+	for i, legacy := range equipSlotLegacy {
+		mirror := "EquipmentSlot" + strconv.Itoa(i)
+		mv, hasMirror := kv[mirror]
+		lv, hasLegacy := kv[legacy]
+		if !hasMirror && !hasLegacy {
+			continue
+		}
+		canonical := lv
+		if canonical == "" {
+			canonical = mv
+		}
+		if !hasLegacy || lv != canonical {
+			kv[legacy] = canonical
+			changed = true
+		}
+		if hasMirror && mv != canonical {
+			kv[mirror] = canonical
+			changed = true
+		}
+	}
+	return changed
+}
+
 // FixBattleSuitSlots 把已落盘战装（模块 5）的槽位数据迁移到客户端实际读取的键名（幂等）：
 //  1. EquipmentSlotN 有值而 EarringsId 这套为空/缺失 → 拷到老键名；
 //  2. 两者都在但值不同 → 以非空老键名为准（老键名为空则取镜像值）；
@@ -443,28 +469,7 @@ func (s *Server) FixBattleSuitSlots() (int, error) {
 			continue
 		}
 		kv := itemCustomDataMap(st)
-		changed := false
-		for i, legacy := range equipSlotLegacy {
-			mirror := "EquipmentSlot" + strconv.Itoa(i)
-			mv, hasMirror := kv[mirror]
-			lv, hasLegacy := kv[legacy]
-			if !hasMirror && !hasLegacy {
-				continue
-			}
-			canonical := lv
-			if canonical == "" {
-				canonical = mv
-			}
-			if !hasLegacy || lv != canonical {
-				kv[legacy] = canonical
-				changed = true
-			}
-			if hasMirror && mv != canonical {
-				kv[mirror] = canonical
-				changed = true
-			}
-		}
-		if !changed {
+		if !normalizeSuitSlots(kv) {
 			out = appendField(out, e)
 			continue
 		}
@@ -791,9 +796,21 @@ func (s *Server) handleBattleSuit(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		reqBody, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			http.Error(w, "invalid skill upgrade body", http.StatusBadRequest)
+			return
+		}
+		var nonce uint64
+		if header := r.Header.Get("Nonce"); header != "" {
+			nonce, err = strconv.ParseUint(header, 10, 31)
+			if err != nil {
+				http.Error(w, "invalid skill upgrade nonce", http.StatusBadRequest)
+				return
+			}
+		}
 		s.mu.Lock()
-		delta, status, err := s.commitBattleSuitSkillUpgradeLocked(parts[0], index, reqBody)
+		delta, status, err := s.commitBattleSuitSkillUpgradeLocked(parts[0], index, reqBody, nonce)
 		s.mu.Unlock()
 		if err != nil {
 			s.log.Warn("battle suit skill upgrade rejected", "suit", parts[0], "skill", index, "status", status, "err", err)

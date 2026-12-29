@@ -11,11 +11,18 @@ import (
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
 )
 
-const missionModule = 9
+const (
+	missionModule      = 9
+	dailyMissionGroup  = 11
+	weeklyMissionGroup = 12
+	guidedEventKey     = "GuidedEvent_240702"
+	guidedEventTrack   = "GuidedEvent_240702/Mission"
+)
 
 type missionRewardSelection struct {
-	ids      map[uint64]int // zero = unscoped; 12 = explicit weekly
-	allDaily bool
+	ids        map[uint64]int // zero = unscoped; 12 = explicit weekly
+	batchGroup int            // daily or weekly tasks and activity chests; zero for single claims
+	eventID    uint64         // single explicit claim in the observed guided event track
 }
 
 func parseMissionRewardSelection(body []byte) (missionRewardSelection, error) {
@@ -23,8 +30,24 @@ func parseMissionRewardSelection(body []byte) (missionRewardSelection, error) {
 	if err != nil || len(fields) == 0 || len(fields) > 100 {
 		return missionRewardSelection{}, errors.New("invalid mission reward request")
 	}
-	if len(fields) == 1 && fields[0].Num == 9 && fields[0].Wire == 2 && len(fields[0].Data) == 0 {
-		return missionRewardSelection{allDaily: true}, nil
+	if len(fields) == 1 && fields[0].Num == 9 && fields[0].Wire == 2 {
+		category, err := pbwire.Decode(fields[0].Data)
+		if err == nil {
+			if len(category) == 0 {
+				return missionRewardSelection{batchGroup: dailyMissionGroup}, nil
+			}
+			if len(category) == 1 && category[0].Num == 1 && category[0].Wire == 0 && category[0].Var <= 1 {
+				return missionRewardSelection{batchGroup: dailyMissionGroup + int(category[0].Var)}, nil
+			}
+		}
+		return missionRewardSelection{}, errors.New("invalid recurring mission batch category")
+	}
+	if len(fields) == 1 && fields[0].Num == 2 && fields[0].Wire == 2 {
+		id, err := parseGuidedMissionSelector(fields[0].Data)
+		if err != nil {
+			return missionRewardSelection{}, err
+		}
+		return missionRewardSelection{eventID: id}, nil
 	}
 	ids := make(map[uint64]int, len(fields))
 	for _, f := range fields {
@@ -40,7 +63,7 @@ func parseMissionRewardSelection(body []byte) (missionRewardSelection, error) {
 		for _, field := range selector {
 			switch {
 			case field.Num == 1 && field.Wire == 0 && field.Var == 1 && group == 0:
-				group = 12 // explicit weekly selector, observed on mission 11017
+				group = weeklyMissionGroup // explicit weekly selector, observed on mission 11017
 			case field.Num == 2 && field.Wire == 0 && field.Var > 0 && field.Var <= math.MaxInt32 && id == 0:
 				id = field.Var
 			default:
@@ -55,6 +78,29 @@ func parseMissionRewardSelection(body []byte) (missionRewardSelection, error) {
 	return missionRewardSelection{ids: ids}, nil
 }
 
+func parseGuidedMissionSelector(body []byte) (uint64, error) {
+	invalid := errors.New("unsupported event mission selector")
+	fields, err := pbwire.Decode(body)
+	if err != nil || len(fields) != 3 {
+		return 0, invalid
+	}
+	var event, track bool
+	var id uint64
+	for _, field := range fields {
+		switch {
+		case field.Num == 1 && field.Wire == 2 && string(field.Data) == guidedEventKey && !event:
+			event = true
+		case field.Num == 2 && field.Wire == 2 && string(field.Data) == guidedEventTrack && !track:
+			track = true
+		case field.Num == 3 && field.Wire == 0 && field.Var > 0 && field.Var <= math.MaxInt32 && id == 0:
+			id = field.Var
+		default:
+			return 0, invalid
+		}
+	}
+	return id, nil
+}
+
 func missionValue(fields []pbwire.Field, num int) uint64 {
 	for _, f := range fields {
 		if f.Num == num && f.Wire == 0 {
@@ -64,8 +110,8 @@ func missionValue(fields []pbwire.Field, num int) uint64 {
 	return 0
 }
 
-// claimRecurringMissions handles daily/weekly IDs or a daily batch in the current
-// snapshot. It leaves reset timers, milestones and other mission groups untouched.
+// claimRecurringMissions settles explicit tasks or a group of tasks and its activity chests.
+// It leaves reset timers and non-selected groups untouched.
 func claimRecurringMissions(module []byte, selection missionRewardSelection) ([]byte, []stageRewardItem, error) {
 	groups, err := pbwire.Decode(module)
 	if err != nil {
@@ -73,10 +119,18 @@ func claimRecurringMissions(module []byte, selection missionRewardSelection) ([]
 	}
 	seen := map[uint64]bool{}
 	var rewards []stageRewardItem
+	batch := selection.batchGroup != 0
+	batchFound := false
 	for g := range groups {
 		group := &groups[g]
-		if group.Wire != 2 || (group.Num != 11 && (selection.allDaily || group.Num != 12)) {
+		if group.Wire != 2 || (group.Num != dailyMissionGroup && group.Num != weeklyMissionGroup) || (batch && group.Num != selection.batchGroup) {
 			continue
+		}
+		if batch {
+			if batchFound {
+				return nil, nil, errors.New("ambiguous recurring mission group")
+			}
+			batchFound = true
 		}
 		groupFields, err := pbwire.Decode(group.Data)
 		if err != nil {
@@ -95,47 +149,32 @@ func claimRecurringMissions(module []byte, selection missionRewardSelection) ([]
 			}
 			id := missionValue(mission, 1)
 			selectedGroup, selected := selection.ids[id]
-			if id == 0 || (!selection.allDaily && (!selected || (selectedGroup != 0 && selectedGroup != group.Num))) {
+			if id == 0 || (!batch && (!selected || (selectedGroup != 0 && selectedGroup != group.Num))) {
 				continue
 			}
 			if seen[id] {
 				return nil, nil, fmt.Errorf("ambiguous recurring mission %d", id)
 			}
 			seen[id] = true
-			if missionValue(mission, 11) != 0 || missionValue(mission, 15) != 1 {
+			eligible, err := missionEligible(mission, id)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !eligible {
 				continue
 			}
-			var threshold uint64
-			for _, f := range mission {
-				if f.Num == 2 && f.Wire == 2 {
-					cond, err := pbwire.Decode(f.Data)
-					if err != nil || threshold != 0 || missionValue(cond, 2) == 0 {
-						return nil, nil, fmt.Errorf("unsupported condition for mission %d", id)
-					}
-					threshold = missionValue(cond, 2)
-				}
+			items, err := missionItems(mission, id)
+			if err != nil {
+				return nil, nil, err
 			}
-			if threshold == 0 || missionValue(mission, 4) < threshold {
-				continue
-			}
-			start := len(rewards)
-			for _, f := range mission {
-				if f.Num != 8 || f.Wire != 2 {
-					continue
-				}
-				it, ok := parseStageRewardItem(f.Data)
-				if !ok || it.Count == 0 || it.Count > math.MaxInt32 || isInstanceKind(it.Kind) || it.Kind == "MissionPoint" || it.Kind == "Stamina" || it.Kind == "ProductNode" || (it.Kind == "Exp" && it.ID != "exp") {
-					return nil, nil, fmt.Errorf("unsupported reward for mission %d", id)
-				}
-				rewards = append(rewards, it)
-			}
+			rewards = append(rewards, items...)
 			n := missionValue(mission, 13)
-			if n > math.MaxInt32 || (n == 0 && len(rewards) == start) {
+			if n > math.MaxInt32 || (n == 0 && len(items) == 0) {
 				return nil, nil, fmt.Errorf("malformed reward for mission %d", id)
 			}
 			if n > 0 {
 				pointID := "daily"
-				if group.Num == 12 {
+				if group.Num == weeklyMissionGroup {
 					pointID = "weekly"
 				}
 				rewards = append(rewards, stageRewardItem{ID: pointID, Kind: "MissionPoint", Count: n})
@@ -144,27 +183,198 @@ func claimRecurringMissions(module []byte, selection missionRewardSelection) ([]
 			entry.Data, _ = setVarintField(entry.Data, 11, 1)
 			changed = true
 		}
-		if points > 0 {
-			meta := gachaBytes(group.Data, 3)
-			fields, err := pbwire.Decode(meta)
-			if err != nil || len(fields) == 0 || missionValue(fields, 1) > math.MaxInt32 || points+missionValue(fields, 1) > math.MaxInt32 {
-				return nil, nil, errors.New("invalid mission point state")
-			}
-			meta, _ = setVarintField(meta, 1, missionValue(fields, 1)+points)
-			for i := range groupFields {
-				if groupFields[i].Num == 3 && groupFields[i].Wire == 2 {
-					groupFields[i].Data = meta
-					break
+		if points > 0 || batch {
+			metaIndex := -1
+			for i, field := range groupFields {
+				if field.Num == 3 && field.Wire == 2 {
+					if metaIndex >= 0 {
+						return nil, nil, errors.New("ambiguous mission point state")
+					}
+					metaIndex = i
 				}
 			}
+			if metaIndex < 0 {
+				return nil, nil, errors.New("mission point state missing")
+			}
+			meta := &groupFields[metaIndex]
+			updated, chests, err := settleMissionPoints(meta.Data, points, batch)
+			if err != nil {
+				return nil, nil, err
+			}
+			meta.Data = updated
+			rewards = append(rewards, chests...)
+			changed = changed || len(chests) > 0
 		}
 		if changed {
 			group.Data = encodeFields(groupFields)
 		}
 	}
-	if !selection.allDaily && len(seen) != len(selection.ids) {
+	if (batch && !batchFound) || (!batch && len(seen) != len(selection.ids)) {
 		return nil, nil, errors.New("mission selector not found in daily/weekly groups")
 	}
+	return encodeFields(groups), rewards, nil
+}
+
+// settleMissionPoints uses the saved definitions, not client-supplied items.
+// A combined claim includes milestones reached by the tasks in the same request.
+func settleMissionPoints(meta []byte, gained uint64, claimChests bool) ([]byte, []stageRewardItem, error) {
+	fields, err := pbwire.Decode(meta)
+	if err != nil || len(fields) == 0 {
+		return nil, nil, errors.New("invalid mission point state")
+	}
+	points := missionValue(fields, 1)
+	if points > math.MaxInt32 || gained > math.MaxInt32-points {
+		return nil, nil, errors.New("invalid mission point state")
+	}
+	points += gained
+	var rewards []stageRewardItem
+	if claimChests {
+		seen := map[uint64]bool{}
+		for i := range fields {
+			chest := &fields[i]
+			if chest.Num != 2 || chest.Wire != 2 {
+				continue
+			}
+			def, err := pbwire.Decode(chest.Data)
+			if err != nil {
+				return nil, nil, err
+			}
+			target, rewarded := missionValue(def, 2), missionValue(def, 3)
+			if target == 0 || target > math.MaxInt32 || seen[target] || rewarded > 1 {
+				return nil, nil, errors.New("invalid or ambiguous activity chest")
+			}
+			seen[target] = true
+			if rewarded != 0 || points < target {
+				continue
+			}
+			items, err := missionRewardItems(def, 1, false)
+			if err != nil || len(items) == 0 {
+				return nil, nil, fmt.Errorf("missing or unsupported reward for activity chest at %d points", target)
+			}
+			rewards = append(rewards, items...)
+			chest.Data, _ = setVarintField(chest.Data, 3, 1)
+		}
+		if len(seen) == 0 {
+			return nil, nil, errors.New("activity chest definitions missing")
+		}
+	}
+	if len(rewards) > 0 {
+		meta = encodeFields(fields)
+	}
+	if gained > 0 {
+		meta, _ = setVarintField(meta, 1, points)
+	}
+	return meta, rewards, nil
+}
+
+func missionEligible(mission []pbwire.Field, id uint64) (bool, error) {
+	if missionValue(mission, 11) != 0 || missionValue(mission, 15) != 1 {
+		return false, nil
+	}
+	var threshold uint64
+	for _, f := range mission {
+		if f.Num == 2 && f.Wire == 2 {
+			cond, err := pbwire.Decode(f.Data)
+			if err != nil || threshold != 0 || missionValue(cond, 2) == 0 {
+				return false, fmt.Errorf("unsupported condition for mission %d", id)
+			}
+			threshold = missionValue(cond, 2)
+		}
+	}
+	return threshold > 0 && missionValue(mission, 4) >= threshold, nil
+}
+
+func missionItems(mission []pbwire.Field, id uint64) ([]stageRewardItem, error) {
+	items, err := missionRewardItems(mission, 8, true)
+	if err != nil {
+		return nil, fmt.Errorf("%w for mission %d", err, id)
+	}
+	return items, nil
+}
+
+func missionRewardItems(fields []pbwire.Field, number int, allowExp bool) ([]stageRewardItem, error) {
+	var rewards []stageRewardItem
+	for _, f := range fields {
+		if f.Num != number || f.Wire != 2 {
+			continue
+		}
+		it, ok := parseStageRewardItem(f.Data)
+		if !ok || it.Count == 0 || it.Count > math.MaxInt32 || isInstanceKind(it.Kind) || it.Kind == "MissionPoint" || it.Kind == "Stamina" || it.Kind == "ProductNode" || (it.Kind == "Exp" && (!allowExp || it.ID != "exp")) {
+			return nil, errors.New("unsupported reward")
+		}
+		rewards = append(rewards, it)
+	}
+	return rewards, nil
+}
+
+// Find a unique child by its leading key field, without treating IDs as global
+// across activities or even across tracks in one activity.
+func findMissionChild(parent []pbwire.Field, number int, key pbwire.Field) (int, []pbwire.Field, error) {
+	index := -1
+	var child []pbwire.Field
+	for i, f := range parent {
+		if f.Num != number || f.Wire != 2 {
+			continue
+		}
+		fields, err := pbwire.Decode(f.Data)
+		if err != nil {
+			return -1, nil, err
+		}
+		matched := false
+		keyCount := 0
+		for _, field := range fields {
+			if field.Num == 1 && field.Wire == key.Wire {
+				keyCount++
+				matched = matched || (field.Var == key.Var && bytes.Equal(field.Data, key.Data))
+			}
+		}
+		if matched {
+			if index >= 0 || keyCount != 1 {
+				return -1, nil, errors.New("ambiguous event mission selector")
+			}
+			index, child = i, fields
+		}
+	}
+	if index < 0 {
+		return -1, nil, errors.New("event mission selector not found")
+	}
+	return index, child, nil
+}
+
+func claimGuidedMission(module []byte, id uint64) ([]byte, []stageRewardItem, error) {
+	groups, err := pbwire.Decode(module)
+	if err != nil {
+		return nil, nil, err
+	}
+	g, event, err := findMissionChild(groups, 13, pbwire.Field{Wire: 2, Data: []byte(guidedEventKey)})
+	if err != nil {
+		return nil, nil, err
+	}
+	t, track, err := findMissionChild(event, 3, pbwire.Field{Wire: 2, Data: []byte(guidedEventTrack)})
+	if err != nil {
+		return nil, nil, err
+	}
+	m, mission, err := findMissionChild(track, 3, pbwire.Field{Wire: 0, Var: id})
+	if err != nil {
+		return nil, nil, err
+	}
+	eligible, err := missionEligible(mission, id)
+	if err != nil || !eligible {
+		return module, nil, err
+	}
+	if missionValue(mission, 13) != 0 {
+		return nil, nil, fmt.Errorf("unsupported event mission points for mission %d", id)
+	}
+	rewards, err := missionItems(mission, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(rewards) == 0 {
+		return nil, nil, fmt.Errorf("missing rewards for event mission %d", id)
+	}
+	track[m].Data, _ = setVarintField(track[m].Data, 11, 1)
+	event[t].Data = encodeFields(track)
+	groups[g].Data = encodeFields(event)
 	return encodeFields(groups), rewards, nil
 }
 
@@ -179,7 +389,13 @@ func (s *Server) commitMissionRewardLocked(selection missionRewardSelection) ([]
 	if err != nil || idx < 0 {
 		return nil, http.StatusInternalServerError, errors.New("mission module missing")
 	}
-	updatedModule, rewards, err := claimRecurringMissions(module, selection)
+	var updatedModule []byte
+	var rewards []stageRewardItem
+	if selection.eventID != 0 {
+		updatedModule, rewards, err = claimGuidedMission(module, selection.eventID)
+	} else {
+		updatedModule, rewards, err = claimRecurringMissions(module, selection)
+	}
 	if err != nil {
 		return nil, http.StatusUnprocessableEntity, err
 	}
@@ -272,6 +488,6 @@ func (s *Server) handleMissionReward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	s.log.Info("mission reward processed", "all_daily", selection.allDaily, "missions", len(selection.ids), "resp_bytes", len(delta))
+	s.log.Info("mission reward processed", "batch_group", selection.batchGroup, "missions", len(selection.ids), "event_mission", selection.eventID, "resp_bytes", len(delta))
 	writeProto(w, delta)
 }

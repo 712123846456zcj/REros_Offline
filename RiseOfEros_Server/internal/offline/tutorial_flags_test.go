@@ -1,8 +1,11 @@
 package offline
 
 import (
+	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/eros-offline/riseofeseros/internal/pbwire"
 )
 
 // 真实存档里 TUTORIAL_FLAG_DATA 的值（2026-12-24 实测，'!C' + base64(FastLZ1)）。
@@ -95,5 +98,82 @@ func TestFastLZLiteralsOnlyInternal(t *testing.T) {
 	dec, ok := fastlz1Decompress(enc)
 	if !ok || string(dec) != in {
 		t.Fatalf("literal roundtrip failed ok=%v got=%q", ok, dec)
+	}
+}
+
+func TestCompleteBlockedErosTutorialForEveryIncompleteGuide(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		flags         []string
+		wantChanged   bool
+		wantHasFinish bool
+	}{
+		{name: "started guide is skipped", flags: []string{"A", "ErosmenututorialFin_Begin", "B"}, wantChanged: true, wantHasFinish: true},
+		{name: "finished guide is unchanged", flags: []string{"A", "ErosmenututorialFin_Begin", "ErosmenututorialFin_Finish", "B"}, wantHasFinish: true},
+		{name: "unstarted legacy guide is skipped", flags: []string{"A", "B"}, wantChanged: true, wantHasFinish: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value, ok := encodeTutorialFlags(tc.flags)
+			if !ok {
+				t.Fatal("encode flags")
+			}
+			entry := pbwire.AppendBytes(nil, 1, []byte("TUTORIAL_FLAG_DATA"))
+			entry = pbwire.AppendBytes(entry, 2, value)
+			storage := pbwire.AppendBytes(nil, 1, entry)
+			got, changed := completeBlockedErosTutorial(storage)
+			if changed != tc.wantChanged {
+				t.Fatalf("changed=%t want=%t", changed, tc.wantChanged)
+			}
+			values, _, err := decodeStorageEntries(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			flags, ok := tutorialFlagList(values["TUTORIAL_FLAG_DATA"])
+			if !ok {
+				t.Fatal("decode result flags")
+			}
+			hasFinish := false
+			for _, flag := range flags {
+				if flag == "ErosmenututorialFin_Finish" {
+					hasFinish = true
+				}
+			}
+			if hasFinish != tc.wantHasFinish {
+				t.Fatalf("finish=%t flags=%v", hasFinish, flags)
+			}
+			if !tc.wantChanged && !bytes.Equal(got, storage) {
+				t.Fatal("unchanged tutorial flags changed storage")
+			}
+			if tc.wantChanged {
+				if len(flags) != len(tc.flags)+1 || flags[len(flags)-2] != "B" {
+					t.Fatalf("existing flag order changed: %v", flags)
+				}
+				again, changed := completeBlockedErosTutorial(got)
+				if changed || !bytes.Equal(again, got) {
+					t.Fatal("migration is not idempotent")
+				}
+			}
+		})
+	}
+}
+
+func TestFreshAccountTutorialStorageEnablesGentlemanMode(t *testing.T) {
+	storage := freshAccountTutorialStorage()
+	vals, _, err := decodeStorageEntries(storage)
+	if err != nil {
+		t.Fatalf("decode fresh storage: %v", err)
+	}
+	if diff := tutorialFlagsDebug(vals["TUTORIAL_FLAG_DATA"]); !strings.Contains(diff, "ErosmenututorialFin_Finish") {
+		t.Fatalf("fresh tutorial flags = %q", diff)
+	}
+	flags, ok := tutorialFlagList(vals["TUTORIAL_FLAG_DATA"])
+	if !ok {
+		t.Fatalf("decode fresh tutorial flags failed: %q", tutorialFlagsDebug(vals["TUTORIAL_FLAG_DATA"]))
+	}
+	if len(flags) != 1 {
+		t.Fatalf("fresh tutorial initialization must not seed story tutorial flags, got %v", flags)
+	}
+	if got := string(vals["IS_GENTLEMAN_MODE_ON"]); got != "true" {
+		t.Fatalf("fresh gentleman mode = %q", got)
 	}
 }

@@ -104,6 +104,8 @@ func (s *Server) syncErosUnlocks(login []byte) ([]byte, bool, error) {
 		return login, false, err
 	}
 	changed := false
+	erosChanged := false
+	var maxLevel uint64
 	for i, f := range entries {
 		if f.Num != 1 || f.Wire != 2 {
 			continue
@@ -112,6 +114,9 @@ func (s *Server) syncErosUnlocks(login []byte) ([]byte, bool, error) {
 		char := gachaBytes(f.Data, 2)
 		if key == "" || len(char) == 0 {
 			continue
+		}
+		if level := stageVar(char, 4); level > maxLevel {
+			maxLevel = level
 		}
 		charFields, err := pbwire.Decode(char)
 		if err != nil {
@@ -161,13 +166,37 @@ func (s *Server) syncErosUnlocks(login []byte) ([]byte, bool, error) {
 		updatedCharacter := encodeFields(charFields)
 		entries[i].Data = pbwire.AppendBytes(nil, 1, []byte(key))
 		entries[i].Data = pbwire.AppendBytes(entries[i].Data, 2, updatedCharacter)
+		erosChanged = true
+	}
+	if erosChanged {
+		if blocks, err = setLoginModule(blocks, erosIdx, erosModuleNumber, encodeProjectionFields(eros, entries)); err != nil {
+			return login, false, err
+		}
 		changed = true
+	}
+	// 旧存档可能已经在 /eros/unlock 里把人物等级升到 2+，但当时模块 20 的
+	// LevelUpEros 成就还没被推进；登录时按现有最高蜜室等级补写，避免退出
+	// 蜜室后仍被 SendGiftTutorial 指引拉回去。
+	if maxLevel > 1 {
+		achIdx, _, achievements, achErr := loginModule(blocks, achievementModule)
+		if achErr != nil {
+			return login, false, achErr
+		}
+		if achIdx >= 0 {
+			updatedAchievements, achChanged, achErr := ensureErosLevelAchievement(achievements, maxLevel)
+			if achErr != nil {
+				return login, false, achErr
+			}
+			if achChanged {
+				if blocks, err = setLoginModule(blocks, achIdx, achievementModule, updatedAchievements); err != nil {
+					return login, false, err
+				}
+				changed = true
+			}
+		}
 	}
 	if !changed {
 		return login, false, nil
-	}
-	if blocks, err = setLoginModule(blocks, erosIdx, erosModuleNumber, encodeProjectionFields(eros, entries)); err != nil {
-		return login, false, err
 	}
 	return rebuildBlk2(top, blocks), true, nil
 }

@@ -2,6 +2,9 @@ package offline
 
 import (
 	"bytes"
+	"encoding/hex"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -217,8 +220,17 @@ func TestMissionRewardAllDailyDoesNotReplayPlayerState(t *testing.T) {
 			}
 		}
 	}
-	if len(rewardTotals) != 3 || rewardTotals["gold"] != gold || rewardTotals["stamina_can_2"] != 1 || rewardTotals["daily"] != points {
-		t.Fatalf("unexpected batch rewards: %+v", rewardTotals)
+	want := map[string]uint64{"gold": gold, "stamina_can_2": 1, "daily": points, "exp_suit_1": 2, "exp_equip_1": 2}
+	if points >= 50 {
+		want["stamina_can_1"] = 1
+	}
+	if len(rewardTotals) != len(want) {
+		t.Fatalf("unexpected batch rewards: %+v, want %+v", rewardTotals, want)
+	}
+	for id, n := range want {
+		if rewardTotals[id] != n {
+			t.Fatalf("batch reward %s = %d, want %d", id, rewardTotals[id], n)
+		}
 	}
 	after, err := Inventory(s.loginBody)
 	if err != nil || balance(after, "gold") != balance(before, "gold")+gold || balance(after, "stamina_can_2") != balance(before, "stamina_can_2")+1 {
@@ -336,4 +348,272 @@ func TestMissionRewardCapturedWeeklySelector(t *testing.T) {
 	if w.Code != http.StatusOK || len(missionTestItems(t, w.Body.Bytes())) != 0 || !bytes.Equal(persisted, s.loginBody) {
 		t.Fatal("repeated weekly claim granted rewards or changed the save")
 	}
+}
+
+func TestMissionRewardActivityChests(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		group   int
+		request []byte
+		points  uint64
+		want    []stageRewardItem
+	}{
+		{"daily", dailyMissionGroup, []byte{0x4a, 0}, 60, []stageRewardItem{
+			{ID: "exp_suit_1", Kind: "BattleSuitExp", Count: 2},
+			{ID: "exp_equip_1", Kind: "EquipmentExp", Count: 2},
+			{ID: "stamina_can_1", Kind: "StaminaCan", Count: 1},
+		}},
+		{"weekly", weeklyMissionGroup, []byte{0x4a, 0x02, 0x08, 0x01}, 70, []stageRewardItem{
+			{ID: "exp_suit_2", Kind: "BattleSuitExp", Count: 2},
+			{ID: "exp_equip_1", Kind: "EquipmentExp", Count: 5},
+			{ID: "stamina_can_2", Kind: "StaminaCan", Count: 2},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := gachaFixture(t)
+			// Recreate the chest-only click with existing activity and no claimable tasks.
+			top, blocks, err := splitBlk2(s.loginBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			idx, _, module, err := loginModule(blocks, missionModule)
+			if err != nil || idx < 0 {
+				t.Fatalf("mission module: %v", err)
+			}
+			groups := mustFields(module)
+			for i, group := range groups {
+				if group.Wire != 2 || (group.Num != dailyMissionGroup && group.Num != weeklyMissionGroup) {
+					continue
+				}
+				entries := mustFields(group.Data)
+				for j, entry := range entries {
+					if entry.Wire != 2 {
+						continue
+					}
+					switch entry.Num {
+					case 1:
+						entries[j].Data, _ = setVarintField(entry.Data, 15, 0)
+					case 3:
+						p := tc.points
+						if group.Num != tc.group {
+							p = 100
+						}
+						entries[j].Data, _ = setVarintField(entry.Data, 1, p)
+					}
+				}
+				groups[i].Data = encodeFields(entries)
+			}
+			blocks, err = setLoginModule(blocks, idx, missionModule, encodeFields(groups))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.loginBody = rebuildBlk2(top, blocks)
+			old := bytes.Clone(s.loginBody)
+			for _, req := range [][]byte{
+				{0x4a, 0x02, 0x08, 0x02},                                      // unknown category
+				{0x4a, 0x04, 0x08, 0, 0x08, 1},                                // duplicate category
+				append(bytes.Clone(tc.request), missionTestRequest(10001)...), // mixed selector
+			} {
+				w := missionTestClaim(s, req)
+				if w.Code != http.StatusBadRequest || !bytes.Equal(old, s.loginBody) {
+					t.Fatalf("invalid request %x mutated save or returned %d", req, w.Code)
+				}
+			}
+			w := missionTestClaim(s, tc.request)
+			if w.Code != http.StatusOK {
+				t.Fatalf("claim: %d %s", w.Code, w.Body.String())
+			}
+			items := missionTestItems(t, w.Body.Bytes())
+			if len(items) != len(tc.want) {
+				t.Fatalf("rewards: %+v", items)
+			}
+			before, err := Inventory(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := Inventory(s.loginBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := func(items []InvItem, id string) uint64 {
+				for _, it := range items {
+					if it.ID == id {
+						return it.Count
+					}
+				}
+				return 0
+			}
+			for i, want := range tc.want {
+				if items[i] != want || count(after, want.ID) != count(before, want.ID)+want.Count {
+					t.Fatalf("reward %+v not granted: %+v", want, items)
+				}
+			}
+			moduleOf := func(login []byte) []byte { return gachaBytes(loginModuleBlock(login, missionModule), missionModule) }
+			for _, other := range []int{dailyMissionGroup, weeklyMissionGroup, 13} {
+				if other != tc.group && !bytes.Equal(gachaBytes(moduleOf(old), other), gachaBytes(moduleOf(s.loginBody), other)) {
+					t.Fatalf("group %d changed", other)
+				}
+			}
+			meta := mustFields(gachaBytes(gachaBytes(moduleOf(s.loginBody), tc.group), 3))
+			if missionValue(meta, 1) != tc.points {
+				t.Fatal("claim consumed points")
+			}
+			for _, field := range meta {
+				if field.Num != 2 || field.Wire != 2 {
+					continue
+				}
+				chest := mustFields(field.Data)
+				if (missionValue(chest, 3) != 0) != (missionValue(chest, 2) <= tc.points) {
+					t.Fatalf("wrong claimed state: %+v", chest)
+				}
+			}
+			persisted, err := os.ReadFile(filepath.Join(s.stateDir, "login.proto"))
+			if err != nil || !bytes.Equal(persisted, s.loginBody) {
+				t.Fatalf("claim not persisted: %v", err)
+			}
+			reloaded := &Server{loginBody: persisted, stateDir: s.stateDir, log: s.log}
+			w = missionTestClaim(reloaded, tc.request)
+			if w.Code != http.StatusOK || len(missionTestItems(t, w.Body.Bytes())) != 0 || !bytes.Equal(persisted, reloaded.loginBody) {
+				t.Fatal("reloaded save granted a chest twice")
+			}
+		})
+	}
+}
+
+func TestMissionRewardRejectsBrokenActivityDefinitions(t *testing.T) {
+	row := func(target uint64, items ...[]byte) []byte {
+		b := pbwire.AppendUvarint(nil, 2, target)
+		for _, it := range items {
+			b = pbwire.AppendBytes(b, 1, it)
+		}
+		return b
+	}
+	valid := row(20, itemMsg("gem", "Gem", 60))
+	for _, bad := range [][]byte{row(20, itemMsg("gem", "Gem", 60)), row(30), row(30, itemMsg("x", "Stamina", 10))} {
+		meta := pbwire.AppendUvarint(nil, 1, 60)
+		meta = pbwire.AppendBytes(meta, 2, valid)
+		meta = pbwire.AppendBytes(meta, 2, bad)
+		if updated, rewards, err := settleMissionPoints(meta, 0, true); err == nil || updated != nil || len(rewards) != 0 {
+			t.Fatalf("invalid chest produced partial settlement: %+v, %v", rewards, err)
+		}
+	}
+}
+
+// Use a synthetic save so the captured request can be tested without distributing
+// the private login snapshots. Other event/track entries intentionally reuse the ID.
+func TestMissionRewardCapturedGuidedSelector(t *testing.T) {
+	const event = "GuidedEvent_240702"
+	const track = "GuidedEvent_240702/Mission"
+	const id = 9990001
+	req, err := hex.DecodeString("12350a124775696465644576656e745f323430373032121a4775696465644576656e745f3234303730322f4d697373696f6e18f1dee104")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector := func(event, track string, id uint64) []byte {
+		body := pbwire.AppendBytes(nil, 1, []byte(event))
+		body = pbwire.AppendBytes(body, 2, []byte(track))
+		return pbwire.AppendBytes(nil, 2, pbwire.AppendUvarint(body, 3, id))
+	}
+	row := func(id, progress, points uint64, rewards ...[]byte) []byte {
+		b := pbwire.AppendUvarint(nil, 1, id)
+		b = pbwire.AppendBytes(b, 2, pbwire.AppendUvarint(nil, 2, 1))
+		b = pbwire.AppendUvarint(b, 4, progress)
+		for _, reward := range rewards {
+			b = pbwire.AppendBytes(b, 8, reward)
+		}
+		if points > 0 {
+			b = pbwire.AppendUvarint(b, 13, points)
+		}
+		return pbwire.AppendUvarint(b, 15, 1)
+	}
+	makeTrack := func(name string, rows ...[]byte) []byte {
+		b := pbwire.AppendBytes(nil, 1, []byte(name))
+		for _, r := range rows {
+			b = pbwire.AppendBytes(b, 3, r)
+		}
+		return pbwire.AppendUvarint(b, 5, 2732842740)
+	}
+	makeEvent := func(name string, tracks ...[]byte) []byte {
+		b := pbwire.AppendBytes(nil, 1, []byte(name))
+		for _, tr := range tracks {
+			b = pbwire.AppendBytes(b, 3, tr)
+		}
+		return b
+	}
+	award := itemMsg("gold", "Gold", 10000)
+	eligible := row(id, 1, 0, award)
+	sibling := row(id+1, 1, 0, award)
+	wrongTrack := makeTrack("OtherTrack", eligible)
+	wrongEvent := makeEvent("OtherEvent", makeTrack(track, eligible))
+	module := func(targetRows ...[]byte) []byte {
+		b := pbwire.AppendBytes(nil, 11, []byte{0x10, 0x01})
+		b = pbwire.AppendBytes(b, 12, []byte{0x10, 0x02})
+		b = pbwire.AppendBytes(b, 13, wrongEvent)
+		return pbwire.AppendBytes(b, 13, makeEvent(event, wrongTrack, makeTrack(track, targetRows...)))
+	}
+	entry := pbwire.AppendBytes(nil, 1, []byte("gold"))
+	entry = pbwire.AppendBytes(entry, 2, itemMsg("gold", "Gold", 123))
+	invBlock := pbwire.AppendBytes(nil, 3, pbwire.AppendBytes(nil, 1, entry))
+	makeServer := func(rows ...[]byte) *Server {
+		body := pbwire.AppendBytes(nil, 2, invBlock)
+		body = pbwire.AppendBytes(body, 2, pbwire.AppendBytes(nil, 9, module(rows...)))
+		return &Server{loginBody: pbwire.AppendBytes(nil, 2, body), stateDir: t.TempDir(), log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	}
+	assertNoop := func(t *testing.T, s *Server, request []byte, status int) {
+		t.Helper()
+		before := bytes.Clone(s.loginBody)
+		w := missionTestClaim(s, request)
+		if w.Code != status || !bytes.Equal(before, s.loginBody) {
+			t.Fatalf("request %x: got HTTP %d, want %d with no mutation: %s", request, w.Code, status, w.Body.String())
+		}
+		if w.Code == http.StatusOK && len(missionTestItems(t, w.Body.Bytes())) != 0 {
+			t.Fatal("no-op claim returned a reward")
+		}
+	}
+	t.Run("scoped payout and durable idempotency", func(t *testing.T) {
+		s := makeServer(eligible, sibling)
+		assertNoop(t, s, selector(event, track, id+2), http.StatusUnprocessableEntity)
+		assertNoop(t, s, selector(event, "OtherTrack", id), http.StatusBadRequest)
+		assertNoop(t, s, selector("OtherEvent", track, id), http.StatusBadRequest)
+		assertNoop(t, s, selector(event, track, 0), http.StatusBadRequest)
+		assertNoop(t, s, append(bytes.Clone(req), missionTestRequest(id)...), http.StatusBadRequest)
+		assertNoop(t, s, append(bytes.Clone(req), req...), http.StatusBadRequest)
+		bad := pbwire.AppendBytes(nil, 1, []byte(event))
+		bad = pbwire.AppendBytes(bad, 1, []byte(event)) // duplicate event, missing track
+		assertNoop(t, s, pbwire.AppendBytes(nil, 2, pbwire.AppendUvarint(bad, 3, id)), http.StatusBadRequest)
+		w := missionTestClaim(s, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("captured claim: HTTP %d %s", w.Code, w.Body.String())
+		}
+		items := missionTestItems(t, w.Body.Bytes())
+		if len(items) != 1 || items[0].ID != "gold" || items[0].Kind != "Gold" || items[0].Count != 10000 {
+			t.Fatalf("unexpected guided awards: %+v", items)
+		}
+		claimed, _ := setVarintField(eligible, 11, 1)
+		if got := gachaBytes(loginModuleBlock(s.loginBody, 9), 9); !bytes.Equal(got, module(claimed, sibling)) {
+			t.Fatal("expected exactly one claimed flag and preserved other tracks and recurring groups")
+		}
+		inv, err := Inventory(s.loginBody)
+		if err != nil || len(inv) != 1 || inv[0].ID != "gold" || inv[0].Count != 10123 {
+			t.Fatalf("inventory after claim: %+v, %v", inv, err)
+		}
+		persisted, err := os.ReadFile(filepath.Join(s.stateDir, "login.proto"))
+		if err != nil || !bytes.Equal(persisted, s.loginBody) {
+			t.Fatalf("committed state missing on disk: %v", err)
+		}
+		reloaded := &Server{loginBody: persisted, stateDir: s.stateDir, log: s.log}
+		assertNoop(t, reloaded, req, http.StatusOK)
+	})
+	t.Run("unmet threshold", func(t *testing.T) {
+		assertNoop(t, makeServer(row(id, 0, 0, award)), req, http.StatusOK)
+	})
+	t.Run("duplicate row", func(t *testing.T) {
+		assertNoop(t, makeServer(eligible, eligible), req, http.StatusUnprocessableEntity)
+	})
+	t.Run("unsupported reward is atomic", func(t *testing.T) {
+		for _, unsupported := range [][]byte{itemMsg("stamina", "Stamina", 10), itemMsg("equipment_test", "Equipment", 1)} {
+			assertNoop(t, makeServer(row(id, 1, 0, award, unsupported)), req, http.StatusUnprocessableEntity)
+		}
+		assertNoop(t, makeServer(row(id, 1, 1, award)), req, http.StatusUnprocessableEntity)
+	})
 }

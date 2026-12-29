@@ -1,10 +1,12 @@
 package offline
 
 import (
-	"embed"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -14,135 +16,154 @@ import (
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
 )
 
-// AccessoryPack GiftBox rewards exported from the client's SETTINGS_DATASET.
-//
-//go:embed tables/accessory_giftboxes.csv
-var accessoryGiftboxTables embed.FS
+//go:embed tables/giftboxes.csv
+var giftboxTable string
+
+const maxBoxCount = 100
 
 type giftboxReward struct {
-	ID    string
-	Type  string
-	Count uint64
+	shopItem
+	weight uint64
 }
 
-func loadAccessoryGiftboxes() (map[string][]giftboxReward, error) {
-	file, err := accessoryGiftboxTables.Open("tables/accessory_giftboxes.csv")
+type giftboxDefinition struct {
+	rewards          []giftboxReward
+	random, shopAuto bool
+	clientDefined    bool // GiftBoxSetting exists; description-only fallbacks cannot be previewed.
+	totalWeight      uint64
+}
+
+func loadGiftboxes() (map[string]giftboxDefinition, error) {
+	rows, err := parseCSVMap(strings.NewReader(giftboxTable))
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-	rows, err := parseCSVMap(file)
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string][]giftboxReward)
+	out := make(map[string]giftboxDefinition)
 	for _, row := range rows {
-		id, itemID, itemType := row["giftbox_id"], row["item_id"], row["item_type"]
-		count, err := strconv.ParseUint(row["quantity"], 10, 32)
-		if err != nil || id == "" || itemID == "" || itemType == "" || count == 0 {
-			return nil, fmt.Errorf("invalid accessory giftbox reward: %v", row)
+		id, itemID, kind := row["giftbox_id"], row["item_id"], row["item_type"]
+		mode, auto := row["mode"], row["shop_auto"]
+		source := row["source"]
+		if source != "GiftBox" && source != "item-description" {
+			return nil, fmt.Errorf("unknown giftbox source for %s", id)
 		}
-		out[id] = append(out[id], giftboxReward{ID: itemID, Type: itemType, Count: count})
+		count, err := strconv.ParseUint(row["quantity"], 10, 32)
+		weight, werr := strconv.ParseUint(row["weight"], 10, 32)
+		if err != nil || werr != nil || id == "" || itemID == "" || kind == "" || count == 0 || weight == 0 || (mode != "all" && mode != "random") || (auto != "0" && auto != "1") {
+			return nil, fmt.Errorf("invalid giftbox reward: %v", row)
+		}
+		box, ok := out[id]
+		if ok && (box.clientDefined != (source == "GiftBox") || box.random != (mode == "random") || box.shopAuto != (auto == "1")) {
+			return nil, fmt.Errorf("inconsistent giftbox mode for %s", id)
+		}
+		box.clientDefined = source == "GiftBox"
+		box.random, box.shopAuto = mode == "random", auto == "1"
+		box.rewards = append(box.rewards, giftboxReward{shopItem{itemID, kind, count}, weight})
+		box.totalWeight += weight
+		out[id] = box
 	}
 	return out, nil
 }
 
-func (s *Server) commitGiftboxRedeemLocked(id string) ([]byte, int, error) {
-	rewards, ok := s.giftboxes[id]
-	if !ok || len(rewards) == 0 {
+func (b giftboxDefinition) pick(roll uint64) shopItem {
+	for _, r := range b.rewards {
+		if roll < r.weight {
+			return r.shopItem
+		}
+		roll -= r.weight
+	}
+	panic("giftbox roll outside configured weight")
+}
+
+func (b giftboxDefinition) expand(count uint64) []shopItem {
+	out := make([]shopItem, 0, count)
+	if b.random {
+		for i := uint64(0); i < count; i++ {
+			out = append(out, b.pick(rand.Uint64N(b.totalWeight)))
+		}
+	} else {
+		for _, r := range b.rewards {
+			item := r.shopItem
+			item.Count *= count // table counts are uint32; callers cap box count
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func giftboxRedeemCount(body []byte) (uint64, error) {
+	if len(body) == 0 {
+		return 1, nil
+	}
+	fields, err := pbwire.Decode(body)
+	if err != nil || len(fields) != 1 || fields[0].Num != 1 || fields[0].Wire != 0 || fields[0].Var < 1 || fields[0].Var > maxBoxCount {
+		return 0, errors.New("invalid giftbox quantity")
+	}
+	return fields[0].Var, nil
+}
+
+func (s *Server) commitGiftboxRedeemLocked(id string, count, now, nonce uint64) ([]byte, int, error) {
+	if count == 0 || count > maxBoxCount {
+		return nil, http.StatusBadRequest, errors.New("invalid giftbox quantity")
+	}
+	if max(s.rev, nonce) >= math.MaxInt32 {
+		return nil, http.StatusConflict, errors.New("giftbox revision exhausted")
+	}
+	box, ok := s.giftboxes[id]
+	if !ok {
 		return nil, http.StatusNotFound, fmt.Errorf("giftbox %q not found", id)
 	}
-	inventory, err := Inventory(s.loginBody)
+	txn, err := newItemGrant(s, s.loginBody, now)
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
-	var quantity uint64
-	for _, item := range inventory {
-		if item.ID == id {
-			quantity = item.Count
-			break
-		}
+	if !txn.canSpend(id, "GiftBox", count) {
+		return nil, http.StatusConflict, fmt.Errorf("not enough giftbox %q", id)
 	}
-	if quantity == 0 {
-		return nil, http.StatusConflict, fmt.Errorf("giftbox %q not in inventory", id)
-	}
-	if quantity > uint64(^uint64(0)>>1) {
-		return nil, http.StatusConflict, errors.New("giftbox quantity out of range")
-	}
-
-	login, _, err := GiveItem(s.loginBody, id, "GiftBox", -1)
-	if err != nil {
+	if err := txn.changeStack(id, "GiftBox", -int64(count)); err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
-	records := make([][]byte, 0, len(rewards))
-	for _, reward := range rewards {
-		if reward.Count > uint64(^uint64(0)>>1) {
-			return nil, http.StatusInternalServerError, fmt.Errorf("giftbox %q reward quantity out of range", id)
-		}
-		login, _, err = GiveItem(login, reward.ID, reward.Type, int64(reward.Count))
-		if err != nil {
+	for _, r := range box.expand(count) {
+		if err := txn.grant(r); err != nil {
 			return nil, http.StatusInternalServerError, err
 		}
-		records = append(records, gachaRewardRecordCount(reward.ID, reward.Type, reward.Count, nil))
 	}
-
-	top, blocks, err := splitBlk2(login)
-	if err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
-	updated := rebuildBlk2(top, blocks)
-	if synced, syncBlocks, changed := s.syncErosAfterGrantLocked(updated); changed {
-		updated, blocks = synced, syncBlocks
-	} else if _, syncBlocks, syncErr := splitBlk2(updated); syncErr == nil {
-		blocks = syncBlocks
-	}
-	if refreshed, refreshErr := s.refreshGachaAffordable(updated); refreshErr == nil {
-		updated = refreshed
-		if _, refreshedBlocks, splitErr := splitBlk2(updated); splitErr == nil {
-			blocks = refreshedBlocks
-		}
-	}
-	invIdx := findInventoryBlock(blocks)
-	if invIdx < 0 {
-		return nil, http.StatusInternalServerError, errors.New("inventory module missing")
-	}
-	if err := s.writeLoginStateLocked(updated); err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
-
-	group := []byte(nil)
-	for _, record := range records {
-		group = pbwire.AppendBytes(group, 1, record)
-	}
-	delta := pbwire.AppendBytes(nil, 1, pbwire.AppendBytes(nil, 4, group))
-	delta = pbwire.AppendBytes(delta, 2, blocks[invIdx].Data)
-	if erosIdx, _, _, erosErr := loginModule(blocks, erosModuleNumber); erosErr == nil && erosIdx >= 0 {
-		delta = appendModuleDelta(delta, blocks, erosModuleNumber)
-	}
-	delta = pbwire.AppendUvarint(delta, 4, s.nextRevLocked())
-	delta = pbwire.AppendUvarint(delta, 5, 1)
-	return delta, http.StatusOK, nil
+	return txn.commit(nonce)
 }
 
 func (s *Server) handleGiftboxRedeem(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
-	id, err := url.PathUnescape(strings.TrimPrefix(r.URL.Path, "/v1/giftbox/redeem/"))
+	id, err := url.PathUnescape(strings.TrimPrefix(r.URL.EscapedPath(), "/v1/giftbox/redeem/"))
 	if err != nil || id == "" || strings.Contains(id, "/") {
 		http.Error(w, "invalid giftbox id", http.StatusBadRequest)
 		return
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64<<10))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32))
+	if err != nil {
+		http.Error(w, "invalid giftbox request", http.StatusBadRequest)
+		return
+	}
+	count, err := giftboxRedeemCount(body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	nonce, err := purchaseNonce(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	s.mu.Lock()
-	delta, status, err := s.commitGiftboxRedeemLocked(id)
+	delta, status, err := s.commitGiftboxRedeemLocked(id, count, uint64(time.Now().Unix()), nonce)
 	s.mu.Unlock()
 	if err != nil {
 		s.log.Warn("giftbox redeem rejected", "giftbox", id, "status", status, "err", err)
 		http.Error(w, err.Error(), status)
 		return
 	}
-	s.log.Info("giftbox redeemed", "giftbox", id, "rewards", len(s.giftboxes[id]), "resp_bytes", len(delta), "at", time.Now().Unix())
+	s.log.Info("giftbox redeemed", "giftbox", id, "count", count, "resp_bytes", len(delta))
 	writeProto(w, delta)
 }

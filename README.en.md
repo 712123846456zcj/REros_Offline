@@ -16,14 +16,14 @@ A free, open-source community project that lets the original Rise of Eros client
 
 The first bundled release is in preparation. Once published, get it from [Releases](https://github.com/712123846456zcj/REros_Offline/releases). The small bundle contains the **offline launcher, compiled server, client patch, and a quick-start guide**. You will need to obtain the roughly 35 GB original client archive separately; it is not included.
 
-1. Extract the bundle and the original client separately. Follow the included guide to place the client and apply the patch.
+1. Extract the bundle and original client separately. Keep `RiseOfEros_client`, `RiseOfEros_Server`, and the launcher together in one folder with an English path, then apply the client patch as described in the included guide.
 2. Open `RiseOfEros.OfflineLauncher.exe` and create or sign in to a local account.
 3. Click **Play** to start both the local server and the client. No terminal is needed. Keep the server's data directory to preserve your saves.
 
 ## Build and configure
 
 - `RiseOfEros_Server/`: Go 1.27+, no CGO. Run `go build -o bin/riseofeseros.exe ./cmd/riseofeseros` from that directory. `configs/config.json` sets the data directory and bind addresses. Defaults are loopback-only; do not expose the GM panel to the internet.
-- The offline launcher is distributed with the bundled release; its source is not published in this repository. Use `launcher.json` to configure server and client paths.
+- This repository publishes only the server source. The offline launcher and client patch are distributed with the bundle, not in Git. The launcher looks only for `RiseOfEros_client/RiseOfEros.exe` and `RiseOfEros_Server/riseofeseros.exe` next to itself; no path configuration is needed.
 - Building from source does not install the complete game. A compatible client patch and server bootstrap data are still needed. The repository does not include the full original client or personal saves.
 
 This project is not affiliated with the game’s developers or publishers. Game assets and trademarks belong to their respective owners.

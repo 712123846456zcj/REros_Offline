@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"strings"
+
+	"github.com/eros-offline/riseofeseros/internal/pbwire"
 )
 
 // 本文件处理 storage 里 TUTORIAL_FLAG_DATA 的合并。
@@ -167,4 +169,55 @@ func tutorialFlagsDebug(v []byte) string {
 		return ""
 	}
 	return strings.Join(flags, ",")
+}
+
+// completeBlockedErosTutorial marks the known stuck Eros menu tutorial as
+// completed for every existing account that lacks its Finish flag, including
+// saves created before the tutorial ever recorded its Begin marker.
+func completeBlockedErosTutorial(storage []byte) ([]byte, bool) {
+	const key = "TUTORIAL_FLAG_DATA"
+	const finish = "ErosmenututorialFin_Finish"
+	values, _, err := decodeStorageEntries(storage)
+	if err != nil {
+		return storage, false
+	}
+	flags, ok := tutorialFlagList(values[key])
+	if !ok {
+		return storage, false
+	}
+	for _, flag := range flags {
+		if flag == finish {
+			return storage, false
+		}
+	}
+	flags = append(flags, finish)
+	encoded, ok := encodeTutorialFlags(flags)
+	if !ok {
+		return storage, false
+	}
+	entry := pbwire.AppendBytes(nil, 1, []byte(key))
+	entry = pbwire.AppendBytes(entry, 2, encoded)
+	return mergeStorage(storage, pbwire.AppendBytes(nil, 1, entry)), true
+}
+
+// freshAccountTutorialStorage marks the known stuck Eros menu tutorial as
+// completed for newly-created accounts, and enables Gentleman Mode so the
+// Eros film scene renders instead of the censored/blank placeholder. It
+// intentionally seeds no other progress.
+//
+// 2026-12-29 note: seeding the earlier canonical flag chain (1-0 ... 1-2) makes
+// an empty-progress new account replay the 1-1 story tutorial and fall back to
+// the login page, so only the trailing Finish flag is seeded here.
+func freshAccountTutorialStorage() []byte {
+	value, ok := encodeTutorialFlags([]string{"ErosmenututorialFin_Finish"})
+	if !ok {
+		return nil
+	}
+	out := pbwire.AppendBytes(nil, 1, storageEntryBytes("TUTORIAL_FLAG_DATA", value))
+	return pbwire.AppendBytes(out, 1, storageEntryBytes("IS_GENTLEMAN_MODE_ON", []byte("true")))
+}
+
+func storageEntryBytes(key string, value []byte) []byte {
+	entry := pbwire.AppendBytes(nil, 1, []byte(key))
+	return pbwire.AppendBytes(entry, 2, value)
 }

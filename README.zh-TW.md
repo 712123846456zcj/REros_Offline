@@ -16,14 +16,14 @@ Rise of Eros（慾神幻想）的免費開源社群離線專案。使用原版�
 
 首個整合發行版正在準備，發布後請到 [Releases](https://github.com/712123846456zcj/REros_Offline/releases) 下載。輕量發行包內含**離線啟動器、編譯完成的伺服器、客戶端補丁與簡明說明書**。約 35 GB 的原版客戶端壓縮檔需另行準備，不包含在發行包內。
 
-1. 分別解壓縮發行包與原版客戶端，依包內說明放置客戶端並套用補丁。
+1. 分別解壓縮發行包與原版客戶端，將 `RiseOfEros_client`、`RiseOfEros_Server` 和啟動器放在同一個英文路徑下，並依包內說明套用客戶端補丁。
 2. 開啟 `RiseOfEros.OfflineLauncher.exe`，建立本機帳號或登入。
 3. 按「進入遊戲」，啟動器會一鍵啟動本機伺服器和客戶端，無須手動開啟終端機。保留伺服器資料目錄即可保留本機存檔。
 
 ## 開發與設定
 
 - `RiseOfEros_Server/`：需要 Go 1.27+，不依賴 CGO。在該目錄執行 `go build -o bin/riseofeseros.exe ./cmd/riseofeseros`。`configs/config.json` 設定資料目錄及監聽位址，預設只監聽本機；請勿將 GM 後台開放至公網。
-- 離線啟動器隨整合發行包提供，原始碼不在本儲存庫的公開範圍內。可透過 `launcher.json` 設定伺服器與客戶端路徑。
+- 公開原始碼僅包含伺服器。離線啟動器與客戶端補丁僅隨整合發行包提供，不納入 Git；啟動器只會找同層目錄中的 `RiseOfEros_client/RiseOfEros.exe` 和 `RiseOfEros_Server/riseofeseros.exe`，不用設定路徑。
 - 單獨編譯原始碼不會安裝完整遊戲，仍需相容的補丁與伺服器啟動資料。儲存庫不含原版客戶端整包或個人存檔。
 
 本專案與遊戲官方無關。遊戲素材與商標歸原權利人所有。

@@ -120,6 +120,10 @@ func costAffordable(costs []gachaCost, have map[string]uint64) bool {
 // 精选票×1 = 神之玉×2，十连 10 票 → 20 神之玉，与客户端「召唤10次 消耗神之玉×20」一致。
 func (s *Server) gachaPayment(pool *gachaPool, unit gachaUnit, have map[string]uint64) []gachaCost {
 	base := pool.paymentFor(unit)
+	// The guided single-pull dialog only previews tickets (0 -> -1), not gems.
+	if s.usesFreshStart() && !s.cleared103 && pool.id == residentPool && unit.name == residentUnit {
+		return base
+	}
 	if len(base) == 0 || costAffordable(base, have) {
 		return base
 	}

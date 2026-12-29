@@ -321,3 +321,23 @@ func TestShopOutfitBuyGrantsOutfit(t *testing.T) {
 		t.Fatalf("buy with insufficient outfitcoin status=%d err=%v, want 409", status, err)
 	}
 }
+
+func TestShopBuyECoinRequiresOrder(t *testing.T) {
+	s := shopFixture(t)
+	seedGrantItem(t, s, "ecoin", "Ecoin", 200000)
+	start := s.loginBody
+	for _, tc := range []struct{ shop, page, sku string }{
+		{"Shop_IAP", "Page_IAP", "iap_diamond5_1_1stGifts1"},
+		{"Shop_Pass", "Page_PassEvent026", "PassEvent026_Basic"},
+		{"Shop_Pass", "Page_PassEvent026", "PassEvent026_Premium"},
+	} {
+		item := findShopCommodityRaw(findShopPageBody(s.partialShopsBody, tc.page), tc.sku)
+		if item == nil {
+			t.Fatalf("missing catalog item %s", tc.sku)
+		}
+		w := passPost(s, "/shop/buy", shopBuyReq(tc.shop, tc.page, tc.sku, protoStringField(item, 13), 1))
+		if w.Code != http.StatusNotImplemented || !bytes.Equal(start, s.loginBody) || s.rev != 0 {
+			t.Fatalf("direct ECoin purchase %s: status=%d", tc.sku, w.Code)
+		}
+	}
+}

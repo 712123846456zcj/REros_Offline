@@ -16,6 +16,8 @@ import (
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
 )
 
+const freshTutorialChain = "ErosmenututorialFin_Finish"
+
 func testOfflineAccountServer(t *testing.T) *Server {
 	t.Helper()
 	state := t.TempDir()
@@ -86,6 +88,38 @@ func TestOfflineAccountRegisterLoginNicknameAndPassword(t *testing.T) {
 	}
 }
 
+func TestExistingOfflineAccountGetsErosTutorialSkipOnLogin(t *testing.T) {
+	s := testOfflineAccountServer(t)
+	alice, err := s.registerOfflineAccountLocked("alice", "alice-password", "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.registerOfflineAccountLocked("bob", "bob-password", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	value, ok := encodeTutorialFlags([]string{"A", "B"})
+	if !ok {
+		t.Fatal("encode legacy flags")
+	}
+	entry := pbwire.AppendBytes(nil, 1, []byte("TUTORIAL_FLAG_DATA"))
+	entry = pbwire.AppendBytes(entry, 2, value)
+	legacy := pbwire.AppendBytes(nil, 1, entry)
+	path := filepath.Join(s.offlineProfileDir(alice.ID, s.offlinePrimaryID), "storage.proto")
+	if err := os.WriteFile(path, legacy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.loginOfflineAccountLocked("alice", "alice-password"); err != nil {
+		t.Fatal(err)
+	}
+	if got := tutorialFlagsOf(s.storageState); got != "A,B,ErosmenututorialFin_Finish" {
+		t.Fatalf("migrated flags = %q", got)
+	}
+	disk, err := os.ReadFile(path)
+	if err != nil || tutorialFlagsOf(disk) != "A,B,ErosmenututorialFin_Finish" {
+		t.Fatalf("persisted flags = %q, %v", tutorialFlagsOf(disk), err)
+	}
+}
+
 func TestOfflineAccountsKeepSeparateSaveProfiles(t *testing.T) {
 	s := testOfflineAccountServer(t)
 	rootLogin := filepath.Join(s.offlineRoot(), "login.proto")
@@ -98,8 +132,8 @@ func TestOfflineAccountsKeepSeparateSaveProfiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.offlinePrimaryID != "" || s.stateDir == s.offlineRoot() || s.gachaCount != 0 || len(s.storageState) != 0 {
-		t.Fatal("first fresh registration inherited the guest profile")
+	if s.offlinePrimaryID != "" || s.stateDir == s.offlineRoot() || s.gachaCount != 0 || tutorialFlagsOf(s.storageState) != freshTutorialChain {
+		t.Fatal("first fresh registration inherited guest state or missed tutorial skip")
 	}
 	if got, err := os.ReadFile(rootLogin); err != nil || string(got) != "old-guest-save" {
 		t.Fatalf("root save = %q, %v", got, err)
@@ -115,7 +149,7 @@ func TestOfflineAccountsKeepSeparateSaveProfiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mails, err := Mails(s.loginBody); err != nil || len(mails) != 0 || len(s.storageState) != 0 || s.gachaCount != 0 {
+	if mails, err := Mails(s.loginBody); err != nil || len(mails) != 0 || tutorialFlagsOf(s.storageState) != freshTutorialChain || s.gachaCount != 0 {
 		t.Fatalf("Bob inherited state: mails=%v, storage=%q, draws=%d, err=%v", mails, s.storageState, s.gachaCount, err)
 	}
 	if _, err := s.updateOfflineNicknameLocked("alice", "alice-password", "Alice updated"); err != nil {
@@ -192,10 +226,14 @@ func TestOfflineAccountFreshStartFromReplaySurvivesRestart(t *testing.T) {
 		if mails, err := Mails(s.loginBody); err != nil || len(mails) != 0 {
 			t.Fatalf("fresh mailbox=%v, %v", mails, err)
 		}
+		flags := tutorialFlagsOf(s.storageState)
+		if flags != freshTutorialChain {
+			t.Fatalf("fresh tutorial flags=%q", flags)
+		}
 		w := httptest.NewRecorder()
 		s.handleStorage(w, httptest.NewRequest(http.MethodGet, "/player/storage", nil))
-		if w.Code != http.StatusOK || w.Body.Len() != 0 {
-			t.Fatalf("fresh storage=%d bytes, status %d", w.Body.Len(), w.Code)
+		if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), s.storageState) {
+			t.Fatalf("fresh storage mismatch: body=%d state=%d status=%d", w.Body.Len(), len(s.storageState), w.Code)
 		}
 		s, err = New(dir, log)
 		if err != nil {

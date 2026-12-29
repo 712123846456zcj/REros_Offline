@@ -18,6 +18,9 @@ import (
 //go:embed tables/eros_*.csv tables/battle_suit_eros_unlocks.csv tables/character_gifts.csv
 var erosTableFiles embed.FS
 
+//go:embed assets/character_eros_play.proto.gz
+var embeddedErosPlayGZIP []byte
+
 type erosFilmRule struct {
 	filmID      string
 	itemType    string
@@ -226,10 +229,10 @@ func ownedBattleSuitIDs(blocks []pbwire.Field) map[string]bool {
 	return out
 }
 
-func updateErosFilm(module []byte, characterID string, rule erosFilmRule, gainedExp uint64) ([]byte, error) {
+func updateErosFilm(module []byte, characterID string, rule erosFilmRule, gainedExp uint64) ([]byte, uint64, error) {
 	entries, err := pbwire.Decode(module)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	characterIndex := -1
 	var character []byte
@@ -241,18 +244,25 @@ func updateErosFilm(module []byte, characterID string, rule erosFilmRule, gained
 			continue
 		}
 		if characterIndex >= 0 {
-			return nil, errors.New("duplicate Eros character entry")
+			return nil, 0, errors.New("duplicate Eros character entry")
 		}
 		characterIndex = i
 		character = gachaBytes(entry.Data, 2)
 	}
 	if characterIndex < 0 || len(character) == 0 {
-		return nil, errors.New("Eros character state not found")
+		return nil, 0, errors.New("Eros character state not found")
 	}
 
 	charFields, err := pbwire.Decode(character)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	var currentLevel uint64
+	for _, field := range charFields {
+		if field.Num == 4 && field.Wire == 0 {
+			currentLevel = field.Var
+			break
+		}
 	}
 	filmIndex := -1
 	var film []byte
@@ -261,17 +271,17 @@ func updateErosFilm(module []byte, characterID string, rule erosFilmRule, gained
 			continue
 		}
 		if filmIndex >= 0 {
-			return nil, errors.New("duplicate Eros film entry")
+			return nil, 0, errors.New("duplicate Eros film entry")
 		}
 		filmIndex = i
 		film = gachaBytes(field.Data, 2)
 	}
 	if filmIndex < 0 || len(film) == 0 {
-		return nil, errors.New("Eros film state not found")
+		return nil, 0, errors.New("Eros film state not found")
 	}
 	filmFields, err := pbwire.Decode(film)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var currentExp uint64
 	for _, field := range filmFields {
@@ -281,7 +291,7 @@ func updateErosFilm(module []byte, characterID string, rule erosFilmRule, gained
 		}
 	}
 	if math.MaxUint64-currentExp < gainedExp {
-		return nil, errors.New("Eros experience overflow")
+		return nil, 0, errors.New("Eros experience overflow")
 	}
 	newExp := currentExp + gainedExp
 	updatedFilm, _ := setVarintField(film, 2, newExp)
@@ -290,20 +300,63 @@ func updateErosFilm(module []byte, characterID string, rule erosFilmRule, gained
 	}
 	charFields[filmIndex].Data, _ = pbwire.ReplaceBytes(charFields[filmIndex].Data, 2, updatedFilm)
 	updatedCharacter := encodeFields(charFields)
-	if rule.erosLevel > 0 && newExp >= rule.expRequired {
-		var currentLevel uint64
-		for _, field := range charFields {
-			if field.Num == 4 && field.Wire == 0 {
-				currentLevel = field.Var
-				break
-			}
-		}
-		if rule.erosLevel > currentLevel {
-			updatedCharacter, _ = setVarintField(updatedCharacter, 4, rule.erosLevel)
-		}
+	newLevel := currentLevel
+	if rule.erosLevel > 0 && newExp >= rule.expRequired && rule.erosLevel > currentLevel {
+		updatedCharacter, _ = setVarintField(updatedCharacter, 4, rule.erosLevel)
+		newLevel = rule.erosLevel
 	}
 	entries[characterIndex].Data, _ = pbwire.ReplaceBytes(entries[characterIndex].Data, 2, updatedCharacter)
-	return encodeFields(entries), nil
+	return encodeFields(entries), newLevel, nil
+}
+
+// ensureErosLevelAchievement 在新号蜜室人物等级首次从 1 提升后，把模块 20 的
+// 教学成就 3（NewbieTutorial / LevelUpEros，目标 1）推进到进度 1、完成 1。
+// 客户端 SendGiftTutorial 以 ErosLevelUp<1 判定蜜室引导是否结束；缺少这条
+// 更新会让退出蜜室后仍被指引拉回蜜室。只改这一条成就，保留领取位。
+func ensureErosLevelAchievement(module []byte, level uint64) ([]byte, bool, error) {
+	if level <= 1 {
+		return module, false, nil
+	}
+	fields, err := pbwire.Decode(module)
+	if err != nil {
+		return module, false, err
+	}
+	idx := -1
+	for i, field := range fields {
+		if field.Num != 1 || field.Wire != 2 || protoStringField(field.Data, 1) != "3" {
+			continue
+		}
+		if idx >= 0 {
+			return module, false, nil
+		}
+		idx = i
+	}
+	if idx < 0 {
+		return module, false, nil
+	}
+	entry := fields[idx].Data
+	condition := gachaBytes(entry, 7)
+	if protoStringField(entry, 2) != "NewbieTutorial" || protoStringField(condition, 1) != "LevelUpEros" || stageVar(condition, 2) != 1 {
+		return module, false, nil
+	}
+	if stageVar(entry, 9) >= 1 && stageVar(entry, 14) != 0 {
+		return module, false, nil
+	}
+	var ok bool
+	if stageVar(entry, 9) < 1 {
+		entry, ok = setVarintField(entry, 9, 1)
+		if !ok {
+			return module, false, errors.New("invalid Eros achievement progress")
+		}
+	}
+	if stageVar(entry, 14) == 0 {
+		entry, ok = setVarintField(entry, 14, 1)
+		if !ok {
+			return module, false, errors.New("invalid Eros achievement completion")
+		}
+	}
+	fields[idx].Data = entry
+	return encodeFields(fields), true, nil
 }
 
 func (s *Server) handleErosUnlock(w http.ResponseWriter, r *http.Request, path string) {
@@ -357,7 +410,7 @@ func (s *Server) handleErosUnlock(w http.ResponseWriter, r *http.Request, path s
 		writeErr(w, err)
 		return
 	}
-	if !ownedBattleSuitIDs(blocks)[filmRule.suitID] {
+	if !ownedSuitCharacters(blocks)[characterID] {
 		w.WriteHeader(http.StatusConflict)
 		writeJSONObj(w, map[string]any{"ok": false, "error": "required battle suit is not owned"})
 		return
@@ -395,7 +448,7 @@ func (s *Server) handleErosUnlock(w http.ResponseWriter, r *http.Request, path s
 		writeErr(w, errors.New("Eros module not found"))
 		return
 	}
-	updatedEros, err := updateErosFilm(erosModule, characterID, filmRule, gainedExp)
+	updatedEros, newLevel, err := updateErosFilm(erosModule, characterID, filmRule, gainedExp)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -414,6 +467,29 @@ func (s *Server) handleErosUnlock(w http.ResponseWriter, r *http.Request, path s
 	if err != nil {
 		writeErr(w, err)
 		return
+	}
+	achievementChanged := false
+	if newLevel > 1 {
+		achIdx, _, achievements, achErr := loginModule(updatedBlocks, achievementModule)
+		if achErr != nil {
+			writeErr(w, achErr)
+			return
+		}
+		if achIdx >= 0 {
+			updatedAchievements, changed, achErr := ensureErosLevelAchievement(achievements, newLevel)
+			if achErr != nil {
+				writeErr(w, achErr)
+				return
+			}
+			if changed {
+				updatedBlocks, err = setLoginModule(updatedBlocks, achIdx, achievementModule, updatedAchievements)
+				if err != nil {
+					writeErr(w, err)
+					return
+				}
+				achievementChanged = true
+			}
+		}
 	}
 	updated = rebuildBlk2(top, updatedBlocks)
 	// 同一事务内归一化人物解锁和关联胶片前置条件，避免下一次蜜室
@@ -437,6 +513,9 @@ func (s *Server) handleErosUnlock(w http.ResponseWriter, r *http.Request, path s
 	var delta []byte
 	delta = appendModuleDelta(delta, finalBlocks, 3)
 	delta = appendModuleDelta(delta, finalBlocks, erosModuleNumber)
+	if achievementChanged {
+		delta = appendModuleDelta(delta, finalBlocks, achievementModule)
+	}
 	delta = pbwire.AppendUvarint(delta, 4, s.nextRevLocked())
 	delta = pbwire.AppendUvarint(delta, 5, 1)
 	s.log.Info("character eros gift applied", "character", characterID, "film", filmID, "exp", gainedExp)
@@ -453,13 +532,58 @@ func (s *Server) erosPlayDelta(path string) ([]byte, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, blocks, err := splitBlk2(s.loginBody)
+	if len(s.erosPlayBody) == 0 {
+		return nil, errors.New("Eros play replay template is missing")
+	}
+	delta, err := s.currentErosPlayDeltaLocked()
 	if err != nil {
 		return nil, err
 	}
-	var delta []byte
-	delta = appendModuleDelta(delta, blocks, erosModuleNumber)
-	delta = pbwire.AppendUvarint(delta, 4, s.nextRevLocked())
-	delta = pbwire.AppendUvarint(delta, 5, 1)
 	return delta, nil
+}
+
+// currentErosPlayDeltaLocked keeps the full module set observed in seq28 while
+// replacing every module also present in the current login snapshot.
+func (s *Server) currentErosPlayDeltaLocked() ([]byte, error) {
+	fields, err := pbwire.Decode(s.erosPlayBody)
+	if err != nil {
+		return nil, fmt.Errorf("decode Eros play replay: %w", err)
+	}
+	out := make([]pbwire.Field, 0, len(fields)+2)
+	var hasRev, hasOK bool
+	for _, f := range fields {
+		switch f.Num {
+		case 2:
+			if f.Wire != 2 {
+				return nil, errors.New("invalid Eros play module block")
+			}
+			inner, decodeErr := pbwire.Decode(f.Data)
+			if decodeErr != nil || len(inner) == 0 {
+				return nil, errors.New("invalid Eros play module payload")
+			}
+			if current := loginModuleBlock(s.loginBody, inner[0].Num); len(current) != 0 {
+				f.Data = current
+			}
+		case 4:
+			if f.Wire != 0 {
+				return nil, errors.New("invalid Eros play revision field")
+			}
+			f.Var = s.nextRevLocked()
+			hasRev = true
+		case 5:
+			if f.Wire != 0 {
+				return nil, errors.New("invalid Eros play status field")
+			}
+			f.Var = 1
+			hasOK = true
+		}
+		out = append(out, f)
+	}
+	if !hasRev {
+		out = append(out, pbwire.Field{Num: 4, Wire: 0, Var: s.nextRevLocked()})
+	}
+	if !hasOK {
+		out = append(out, pbwire.Field{Num: 5, Wire: 0, Var: 1})
+	}
+	return encodeFields(out), nil
 }

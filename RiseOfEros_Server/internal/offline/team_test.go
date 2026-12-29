@@ -201,3 +201,50 @@ func TestTeamSetTutorialReplayDuringTutorial(t *testing.T) {
 		t.Fatal("教学阶段应回放含教学角色的抓包")
 	}
 }
+
+func TestTeamSetTutorialReplayGrantsKartSuitBeforeGacha(t *testing.T) {
+	s, _ := teamFixture(t)
+	s.cleared102 = false
+	s.offlineAccount = &offlineAccountState{FreshStart: true}
+	s.loginBody = replayForProgress(t, "login_initial")
+	s.offlineStarterLogin = s.loginBody
+	s.gachaCount = 0
+	if bytes.Contains(loginModuleBlock(s.loginBody, 5), []byte("suit_Kart_1")) {
+		t.Fatal("login_initial fixture 已含 suit_Kart_1，测试前提不成立")
+	}
+	code, body := postTeamSet(t, s, []byte{})
+	if code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", code, body)
+	}
+	if !bytes.Contains(body, []byte("suit_Kart_1")) {
+		t.Fatal("教学队伍回放应仍含 suit_Kart_1")
+	}
+	if !bytes.Contains(loginModuleBlock(s.loginBody, 5), []byte("suit_Kart_1")) {
+		t.Fatal("教学队伍回放前未把 suit_Kart_1 补进当前账号登录快照")
+	}
+	assertSavedProgress(t, s)
+}
+
+func TestLoginSeedsKartSuitBeforeTutorialStage(t *testing.T) {
+	s, _ := teamFixture(t)
+	s.cleared102 = false
+	s.offlineAccount = &offlineAccountState{FreshStart: true}
+	s.loginBody = replayForProgress(t, "login_initial")
+	s.offlineStarterLogin = s.loginBody
+	s.gachaCount = 0
+	login := func() []byte {
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/login", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("login status = %d body=%s", w.Code, w.Body.String())
+		}
+		return w.Body.Bytes()
+	}
+	body := login()
+	if !bytes.Contains(loginModuleBlock(body, 5), []byte("suit_Kart_1")) {
+		t.Fatal("/login 响应未携带 1-1 教学队伍所需的 suit_Kart_1")
+	}
+	if again := loginModuleBlock(login(), 5); !bytes.Equal(again, loginModuleBlock(body, 5)) {
+		t.Fatal("重复登录不应重复追加 suit_Kart_1 条目")
+	}
+}

@@ -4,15 +4,13 @@
 .gocache/
 RiseOfEros_Server/bin/
 RiseOfEros_Server/dist/
-RiseOfEros_Launcher/bin/
-RiseOfEros_Launcher/obj/
-RiseOfEros_Launcher/publish/
-RiseOfEros_Launcher/publish-*/
+/release/
 *.exe
 *.log
 
-# 客户端原版文件（非本仓库源码，体积大，本地存放）
-RiseOfEros_client/
+# 登录器和客户端（含补丁）仅本地保留，不公开源码
+/RiseOfEros_Launcher/
+/RiseOfEros_client/
 *.zip
 
 # 内部资料与本地工具（暂不入库，仅本地保留）

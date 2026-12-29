@@ -1,6 +1,7 @@
 package offline
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
 	"os"
@@ -154,10 +155,20 @@ func TestApplyCharacterDeltaKeepsProfile(t *testing.T) {
 	if lv, _ := ProfileVip(disk); lv != 17 {
 		t.Fatalf("落盘快照 VIP 被冲掉: %d", lv)
 	}
-	// 其余回放模块仍按增量生效（胶片解锁数据不能丢）。
+	// 本服维护的进度不得被旧回放覆盖；背包回包必须是并集，其余模块（如胶片）照常合入。
 	dm := deltaMods(t, delta)
+	original, persisted := loginMods(t, snap), loginMods(t, disk)
 	for id, d := range dm {
-		if id == 2 || id == 3 {
+		switch id {
+		case 2, 8, 11, dailyCampaignModule, passModule:
+			if !bytes.Equal(sm[id], original[id]) || !bytes.Equal(bm[id], original[id]) || !bytes.Equal(persisted[id], original[id]) {
+				t.Fatalf("本地进度模块 %d 被回放覆盖", id)
+			}
+			continue
+		case 3:
+			if !bytes.Equal(bm[id], sm[id]) || !bytes.Equal(persisted[id], sm[id]) {
+				t.Fatal("客户端背包与合并后的存档不一致")
+			}
 			continue
 		}
 		if string(sm[id]) != string(d) {

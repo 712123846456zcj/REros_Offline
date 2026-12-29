@@ -607,6 +607,15 @@ func makeGachaInstance(template []byte, r gachaReward, uid, rarity string, now u
 	if !hasRarity {
 		return nil, nil, errors.New("missing gacha template rarity")
 	}
+	if r.kind == "BattleSuit" {
+		kv := itemCustomDataMap(owned)
+		if normalizeSuitSlots(kv) {
+			owned, _, err = setSuitCustomData(owned, kv)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
 	revealed = pbwire.AppendUvarint(append([]byte(nil), owned...), 6, 1)
 	return owned, revealed, nil
 }
@@ -819,7 +828,18 @@ func (s *Server) handleGachaPlay(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if !s.cleared102 {
 		// 教学引导抽卡：仍回放抓包（真实事务只从 1-2 通关之后开始）。
+		if s.usesFreshStart() && s.gachaCount >= 2 {
+			s.mu.Unlock()
+			http.Error(w, "tutorial summons already completed", http.StatusConflict)
+			return
+		}
 		s.gachaCount++
+		if err := s.syncGuideDrawsLocked(false); err != nil {
+			s.gachaCount--
+			s.mu.Unlock()
+			writeErr(w, err)
+			return
+		}
 		body := s.gachaPlayBody
 		if s.gachaCount > 1 && len(s.gachaPlay2Body) > 0 {
 			body = s.gachaPlay2Body
@@ -834,7 +854,7 @@ func (s *Server) handleGachaPlay(w http.ResponseWriter, r *http.Request) {
 		}
 		s.saveProgressLocked()
 		s.mu.Unlock()
-		body = s.stampDelta(body)
+		body = s.stampDelta(s.projectTutorialDelta(body))
 		s.log.Info("gacha play (tutorial replay)", "path", r.URL.Path, "req_bytes", len(reqBody), "resp_bytes", len(body))
 		writeProto(w, body)
 		return

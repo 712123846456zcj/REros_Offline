@@ -1,11 +1,12 @@
 package offline
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
@@ -93,6 +94,41 @@ func findShopPageBodyDepth(raw []byte, pageID string, depth int) []byte {
 	return nil
 }
 
+func isVoucherKind(kind string) bool {
+	return kind == "Voucher" || kind == "VoucherBattleSuit"
+}
+
+func shopContainsPage(raw []byte, shopID, pageID string) bool {
+	return shopContainsPageDepth(raw, shopID, pageID, 0)
+}
+
+func shopContainsPageDepth(raw []byte, shopID, pageID string, depth int) bool {
+	if depth > 10 || len(raw) < 2 {
+		return false
+	}
+	fields, err := pbwire.Decode(raw)
+	if err != nil {
+		return false
+	}
+	isShop := protoStringField(raw, 1) == shopID
+	for _, f := range fields {
+		if f.Wire != 2 {
+			continue
+		}
+		if isShop && f.Num == 2 && protoStringField(f.Data, 1) == pageID {
+			body := gachaBytes(f.Data, 2)
+			if protoStringField(body, 1) == pageID && len(parseShopCommodities(body)) > 0 {
+				return true
+			}
+		}
+		// Commodity payloads need not be traversed to find a shop.
+		if bytes.Contains(f.Data, []byte(shopID)) && shopContainsPageDepth(f.Data, shopID, pageID, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
 // parseShopCommodities 解出页 body 里的 repeated #4 商品。
 func parseShopCommodities(pageBody []byte) []shopCommodity {
 	fs, err := pbwire.Decode(pageBody)
@@ -163,15 +199,21 @@ func parseShopBuyRequest(body []byte) (shopID, pageID, commodityID, check string
 }
 
 // commitShopBuyLocked 处理商店购买（凭证兑换箱等）：扣 Cost、发 Reward。
-// BattleSuit 奖励造实例写进模块 5（套装模块），其余走背包；响应 delta 形态与抽卡奖励一致
-// （PlayerUniversalResponse.Event.GainItemEvent 字段 4 + 背包 + 套装 + 修订号）。
+// 与礼包兑换共用发放事务，实例与堆叠物品各写对应模块。
 func (s *Server) commitShopBuyLocked(reqBody []byte, now uint64) ([]byte, int, error) {
-	_, pageID, commodityID, check, count := parseShopBuyRequest(reqBody)
+	return s.commitShopBuyWithNonceLocked(reqBody, now, 0)
+}
+
+func (s *Server) commitShopBuyWithNonceLocked(reqBody []byte, now, nonce uint64) ([]byte, int, error) {
+	if max(s.rev, nonce) >= math.MaxInt32 {
+		return nil, http.StatusConflict, errors.New("shop revision exhausted")
+	}
+	if _, err := pbwire.Decode(reqBody); err != nil {
+		return nil, http.StatusBadRequest, errors.New("invalid shop buy request")
+	}
+	shopID, pageID, commodityID, check, count := parseShopBuyRequest(reqBody)
 	if pageID == "" || commodityID == "" {
 		return nil, http.StatusBadRequest, errors.New("shop buy: missing pageId or commodityId")
-	}
-	if count == 0 {
-		count = 1
 	}
 	pageBody := findShopPageBody(s.partialShopsBody, pageID)
 	if pageBody == nil {
@@ -187,6 +229,15 @@ func (s *Server) commitShopBuyLocked(reqBody []byte, now uint64) ([]byte, int, e
 	}
 	if com == nil {
 		return nil, http.StatusBadRequest, fmt.Errorf("commodity %q not in %s", commodityID, pageID)
+	}
+	if !s.validPackBuy(shopID, pageID, check, count, *com) {
+		return nil, http.StatusBadRequest, errors.New("invalid local pack purchase")
+	}
+	if count == 0 {
+		count = 1
+	}
+	if com.Cost.Kind == "Ecoin" || com.Cost.ID == "ecoin" {
+		return nil, http.StatusNotImplemented, errors.New("shop buy: ECoin product requires an order")
 	}
 	if check != "" && com.Check != "" && check != com.Check {
 		return nil, http.StatusBadRequest, errors.New("shop buy: check string mismatch")
@@ -204,183 +255,82 @@ func (s *Server) commitShopBuyLocked(reqBody []byte, now uint64) ([]byte, int, e
 		return nil, http.StatusBadRequest, errors.New("shop buy: commodity has no cost or reward")
 	}
 
-	inv, err := Inventory(s.loginBody)
-	if err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
-	have := make(map[string]uint64, len(inv))
-	for _, it := range inv {
-		have[it.ID] = it.Count
-	}
-	need := com.Cost.Count * count
-	if need == 0 {
-		need = count
-	}
-	if have[com.Cost.ID] < need {
-		return nil, http.StatusConflict, fmt.Errorf("not enough %s (%d < %d)", com.Cost.ID, have[com.Cost.ID], need)
-	}
-	login, _, err := GiveItem(s.loginBody, com.Cost.ID, com.Cost.Kind, -int64(need))
-	if err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
-
-	_, baseBlocks, err := splitBlk2(login)
-	if err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
-	_, _, suitModule, err := loginModule(baseBlocks, 5)
-	if err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
-	owned := map[string]bool{}
-	suitStates := ownedSuitStates(suitModule)
-	for _, e := range gachaEntriesOf(suitModule) {
-		uid := protoStringField(e.Data, 1)
-		if uid != "" {
-			owned[uid] = true
-		}
-		if inner := gachaBytes(e.Data, 2); inner != nil {
-			if id := protoStringField(inner, 2); id != "" {
-				owned[id] = true
-			}
+	if isVoucherKind(com.Cost.Kind) {
+		if shopID != "Shop_Voucher" || !shopContainsPage(s.partialShopsBody, shopID, pageID) || (com.Check != "" && check != com.Check) {
+			return nil, http.StatusBadRequest, errors.New("shop buy: invalid voucher shop, page or check")
 		}
 	}
-
-	var records [][]byte
-	var suitAdd []byte
-	var outfitIDs []string
+	unitCost := max(com.Cost.Count, 1)
+	if count > math.MaxInt64/unitCost {
+		return nil, http.StatusBadRequest, errors.New("shop buy: cost quantity out of range")
+	}
+	need := unitCost * count
 	for _, rw := range rewards {
-		if rw.Kind == "Outfit" && rw.ID != "" {
-			outfitIDs = append(outfitIDs, rw.ID)
+		if count > math.MaxInt64/max(rw.Count, 1) {
+			return nil, http.StatusBadRequest, errors.New("shop buy: reward quantity out of range")
 		}
-		if rw.Kind == "BattleSuit" {
-			n := rw.Count * count
-			if n == 0 {
-				n = count
+		qty := count * max(rw.Count, 1)
+		if (isInstanceKind(rw.Kind) || (rw.Kind == "GiftBox" && s.giftboxes[rw.ID].shopAuto)) && qty > maxBoxCount {
+			return nil, http.StatusBadRequest, errors.New("shop buy: too many rewards")
+		}
+	}
+	txn, err := newItemGrant(s, s.loginBody, now)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	if !txn.canSpend(com.Cost.ID, com.Cost.Kind, need) {
+		return nil, http.StatusConflict, fmt.Errorf("not enough %s", com.Cost.ID)
+	}
+	if err := txn.changeStack(com.Cost.ID, com.Cost.Kind, -int64(need)); err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	for _, rw := range rewards {
+		if rw.Kind == "PassExp" {
+			if shopID != "Shop_Pass" || pageID != passPage026 || commodityID != passExpProduct026 || rw.ID != passExp026 || rw.Count != 500 || com.Cost.ID != "gem" {
+				return nil, http.StatusNotImplemented, errors.New("shop buy: unsupported pass experience product")
 			}
-			for i := uint64(0); i < n; i++ {
-				id := rw.ID
-				if st, dup := suitStates[id]; dup {
-					// 重复角色：自动折算为铭印进背包。
-					itemID, qty, err := s.duplicateSuitInscription(id, st, suitEnergyPerDup)
-					if err != nil {
-						return nil, http.StatusServiceUnavailable, err
-					}
-					if login, _, err = GiveItem(login, itemID, suitEnergyKind, int64(qty)); err != nil {
-						return nil, http.StatusInternalServerError, err
-					}
-					have[itemID] += qty
-					records = append(records, gachaRewardRecordCount(itemID, suitEnergyKind, qty, nil))
-					continue
-				}
-				level := s.rewardLevel(id, "BattleSuit")
-				if level < 0 {
-					level = 0
-				}
-				r := gachaReward{id: id, kind: "BattleSuit", count: 1}
-				ownedState, popup, err := makeGachaInstance(s.gachaPlay2Body, r, id, strconv.Itoa(level), now)
-				if err != nil {
-					return nil, http.StatusServiceUnavailable, err
-				}
-				suitAdd = pbwire.AppendBytes(suitAdd, 1, gachaEntry(id, ownedState))
-				owned[id] = true
-				suitStates[id] = ownedState
-				records = append(records, gachaRewardRecord(id, "BattleSuit", popup))
+			txn.login, err = addPassExperience(txn.login, rw.Count*count)
+			if errors.Is(err, errPassLimit) || errors.Is(err, errPassUnavailable) {
+				return nil, http.StatusConflict, err
+			}
+			if err != nil {
+				return nil, http.StatusInternalServerError, err
 			}
 			continue
 		}
-		if rw.ID == "" || rw.Kind == "" {
-			return nil, http.StatusBadRequest, fmt.Errorf("shop buy: commodity %q has malformed reward", commodityID)
+		rw.Count = max(rw.Count, 1) * count
+		items := []shopItem{rw}
+		if box := s.giftboxes[rw.ID]; rw.Kind == "GiftBox" && box.shopAuto {
+			items = box.expand(rw.Count)
 		}
-		rewardCount := rw.Count * count
-		if rewardCount == 0 {
-			rewardCount = count
-		}
-		if login, _, err = GiveItem(login, rw.ID, rw.Kind, int64(rewardCount)); err != nil {
-			return nil, http.StatusInternalServerError, err
-		}
-		have[rw.ID] += rewardCount
-		records = append(records, gachaRewardRecordCount(rw.ID, rw.Kind, rewardCount, nil))
-	}
-
-	// 外观（Outfit）：客户端的拥有判定读 Outfits 模块（模块 50）的实例表，不读背包，需同步补实例。
-	outfitsAdded := 0
-	if len(outfitIDs) > 0 {
-		var oerr error
-		login, outfitsAdded, oerr = ensureOutfitInstances(login, outfitIDs, now)
-		if oerr != nil {
-			return nil, http.StatusInternalServerError, oerr
+		for _, it := range items {
+			if err := txn.grant(it); err != nil {
+				return nil, http.StatusInternalServerError, err
+			}
 		}
 	}
-
-	top, blocks, err := splitBlk2(login)
-	if err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
-	invIdx := findInventoryBlock(blocks)
-	if invIdx < 0 {
-		return nil, http.StatusInternalServerError, errors.New("inventory module missing")
-	}
-	suitIdx := -1
-	if len(suitAdd) > 0 {
-		if suitIdx, _, _, _ = loginModule(blocks, 5); suitIdx < 0 {
-			return nil, http.StatusInternalServerError, errors.New("battle suit module missing")
-		}
-		if blocks, err = setLoginModule(blocks, suitIdx, 5, append(append([]byte(nil), mustModule(blocks, suitIdx, 5)...), suitAdd...)); err != nil {
-			return nil, http.StatusInternalServerError, err
-		}
-	}
-	updated := rebuildBlk2(top, blocks)
-	if len(suitAdd) > 0 {
-		if _, b2, serr := splitBlk2(updated); serr == nil {
-			blocks = b2
-		}
-	}
-	if refreshed, rerr := s.refreshGachaAffordable(updated); rerr == nil {
-		updated = refreshed
-		if _, b2, serr := splitBlk2(updated); serr == nil {
-			blocks = b2
-		}
-	}
-	erosChanged := false
-	if synced, b2, changed := s.syncErosAfterGrantLocked(updated); changed {
-		updated = synced
-		blocks = b2
-		erosChanged = true
-	}
-	if err := s.writeLoginStateLocked(updated); err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
-
-	group := []byte(nil)
-	for _, rec := range records {
-		group = pbwire.AppendBytes(group, 1, rec)
-	}
-	delta := pbwire.AppendBytes(nil, 1, pbwire.AppendBytes(nil, 4, group))
-	delta = pbwire.AppendBytes(delta, 2, blocks[invIdx].Data)
-	if len(suitAdd) > 0 {
-		delta = pbwire.AppendBytes(delta, 2, pbwire.AppendBytes(nil, 5, mustModule(blocks, suitIdx, 5)))
-	}
-	if outfitsAdded > 0 {
-		delta = appendModuleDelta(delta, blocks, outfitsModuleNumber)
-	}
-	if erosChanged {
-		delta = appendModuleDelta(delta, blocks, erosModuleNumber)
-	}
-	delta = pbwire.AppendUvarint(delta, 4, s.nextRevLocked())
-	delta = pbwire.AppendUvarint(delta, 5, 1)
-	return delta, http.StatusOK, nil
+	return txn.commit(nonce)
 }
 
 // handleShopBuy 处理商店购买：POST /shop/buy（凭证兑换箱 / 自选 SSR 箱走这里）。
 func (s *Server) handleShopBuy(w http.ResponseWriter, r *http.Request) {
-	reqBody, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
+	reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil {
+		http.Error(w, "invalid shop buy request", http.StatusBadRequest)
+		return
+	}
+	nonce, err := purchaseNonce(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	s.mu.Lock()
-	delta, status, err := s.commitShopBuyLocked(reqBody, uint64(time.Now().Unix()))
+	delta, status, err := s.commitShopBuyWithNonceLocked(reqBody, uint64(time.Now().Unix()), nonce)
 	s.mu.Unlock()
 	if err != nil {
 		s.log.Warn("shop buy rejected", "status", status, "err", err)

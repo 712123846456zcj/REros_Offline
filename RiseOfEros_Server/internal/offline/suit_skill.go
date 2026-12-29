@@ -3,6 +3,7 @@ package offline
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -27,8 +28,8 @@ func parseBattleSuitSkillUpgradeRequest(body []byte) (source, target uint64, err
 			target = f.Var
 		}
 	}
-	if !seen[1] || !seen[2] || source == 0 || target != source+1 {
-		return 0, 0, errors.New("battle suit skill upgrade requires adjacent source and target levels")
+	if !seen[1] || !seen[2] || source == 0 || target <= source {
+		return 0, 0, errors.New("battle suit skill upgrade requires increasing source and target levels")
 	}
 	return source, target, nil
 }
@@ -46,8 +47,8 @@ func battleSuitSkillUpgradeCost(rarity, index int, source uint64) (uint64, bool)
 	return slotBase * scale * factor / 1000, true
 }
 
-// commitBattleSuitSkillUpgradeLocked settles one skill level upgrade.
-func (s *Server) commitBattleSuitSkillUpgradeLocked(suitID string, index int, reqBody []byte) ([]byte, int, error) {
+// commitBattleSuitSkillUpgradeLocked settles the entire requested range or leaves the save unchanged.
+func (s *Server) commitBattleSuitSkillUpgradeLocked(suitID string, index int, reqBody []byte, nonce uint64) ([]byte, int, error) {
 	if suitID == "" || index < 0 || index > 3 {
 		return nil, http.StatusBadRequest, errors.New("invalid battle suit skill path")
 	}
@@ -85,15 +86,25 @@ func (s *Server) commitBattleSuitSkillUpgradeLocked(suitID string, index int, re
 			return nil, http.StatusInternalServerError, fmt.Errorf("battle suit %q has invalid rank: %w", suitID, err)
 		}
 	}
+	if rank > suitMaxAwakenRank {
+		return nil, http.StatusInternalServerError, fmt.Errorf("battle suit %q has invalid rank %d", suitID, rank)
+	}
 	maxLevel := rank + 1
 	if current >= maxLevel || target > maxLevel {
 		return nil, http.StatusConflict, fmt.Errorf("battle suit %q %s exceeds rank cap %d", suitID, key, maxLevel)
 	}
 	suitTypeID := protoStringField(state, 2)
 	rarity := s.rewardLevel(suitTypeID, "BattleSuit")
-	cost, ok := battleSuitSkillUpgradeCost(rarity, index, source)
-	if !ok {
-		return nil, http.StatusServiceUnavailable, fmt.Errorf("skill cost unavailable for %q rarity=%d index=%d level=%d", suitTypeID, rarity, index, source)
+	var cost uint64
+	for level := source; level < target; level++ {
+		step, ok := battleSuitSkillUpgradeCost(rarity, index, level)
+		if !ok {
+			return nil, http.StatusServiceUnavailable, fmt.Errorf("skill cost unavailable for %q rarity=%d index=%d level=%d", suitTypeID, rarity, index, level)
+		}
+		cost += step
+	}
+	if max(s.rev, nonce) >= math.MaxInt32 {
+		return nil, http.StatusConflict, errors.New("skill upgrade revision exhausted")
 	}
 	inv, err := Inventory(s.loginBody)
 	if err != nil {
@@ -145,6 +156,8 @@ func (s *Server) commitBattleSuitSkillUpgradeLocked(suitID string, index int, re
 		return nil, http.StatusInternalServerError, err
 	}
 
+	// Preserve a newer client revision when the local service has just restarted.
+	s.rev = max(s.rev, nonce)
 	var delta []byte
 	delta = appendModuleDelta(delta, blocks, 3)
 	delta = appendModuleDelta(delta, blocks, 5)

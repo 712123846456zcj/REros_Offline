@@ -57,10 +57,20 @@ func erosTestLogin(suitID, characterID string, inventory map[string]uint64, film
 	profile := pbwire.AppendBytes(nil, 1, []byte("account-profile-marker"))
 	character := erosTestCharacter(characterID, 1, films...)
 	erosModule := pbwire.AppendBytes(nil, 1, character)
+	achievementCondition := pbwire.AppendBytes(nil, 1, []byte("LevelUpEros"))
+	achievementCondition = pbwire.AppendUvarint(achievementCondition, 2, 1)
+	achievement := pbwire.AppendBytes(nil, 1, []byte("3"))
+	achievement = pbwire.AppendBytes(achievement, 2, []byte("NewbieTutorial"))
+	achievement = pbwire.AppendBytes(achievement, 3, []byte("20"))
+	achievement = pbwire.AppendUvarint(achievement, 5, 3)
+	achievement = pbwire.AppendUvarint(achievement, 6, 1)
+	achievement = pbwire.AppendBytes(achievement, 7, achievementCondition)
+	achievementModuleBytes := pbwire.AppendBytes(nil, 1, achievement)
 	blocks := []pbwire.Field{
 		{Num: 2, Wire: 2, Data: pbwire.AppendBytes(nil, 2, profile)},
 		{Num: 2, Wire: 2, Data: pbwire.AppendBytes(nil, 3, inventoryEntries)},
 		{Num: 2, Wire: 2, Data: pbwire.AppendBytes(nil, 5, suitModule)},
+		{Num: 2, Wire: 2, Data: pbwire.AppendBytes(nil, achievementModule, achievementModuleBytes)},
 		{Num: 2, Wire: 2, Data: pbwire.AppendBytes(nil, erosModuleNumber, erosModule)},
 	}
 	return pbwire.AppendBytes(nil, 2, encodeFields(blocks))
@@ -281,6 +291,77 @@ func TestErosUnlockThresholdAndObservedInesSample(t *testing.T) {
 	})
 }
 
+func TestErosUnlockAllowsOtherSuitOfOwnedCharacter(t *testing.T) {
+	login := erosTestLogin("suit_Ines_3", "character_Ines", map[string]uint64{"exp_eros_3": 12}, erosTestFilm("suit_Ines_statue_4", 0, false))
+	s := newErosTestServer(t, login)
+	response := erosTestRequest(t, s, "unlock", "character_Ines", "suit_Ines_statue_4", erosGiftRequest(
+		erosPayment{id: "exp_eros_3", type_: "BattleSuitGift", count: 12},
+	))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	level, films := erosTestCharacterState(t, s.loginBody, "character_Ines")
+	exp, unlocked, _ := erosFilmValues(t, films["suit_Ines_statue_4"])
+	if exp != 48000 || unlocked != 1 || level != 2 {
+		t.Fatalf("unexpected progression: exp=%d unlocked=%d level=%d", exp, unlocked, level)
+	}
+	entry := achievementTestModule(t, s.loginBody)["3"]
+	if entry == nil || stageVar(entry, 9) != 1 || stageVar(entry, 14) != 1 {
+		t.Fatalf("LevelUpEros achievement not advanced: %x", entry)
+	}
+	if block := decodedDeltaModules(t, response.Body.Bytes())[achievementModule]; len(block) == 0 {
+		t.Fatal("response omitted updated achievement module")
+	}
+	if stored, err := os.ReadFile(filepath.Join(s.stateDir, "login.proto")); err != nil || !bytes.Equal(stored, s.loginBody) {
+		t.Fatalf("achievement update not persisted: err=%v", err)
+	}
+}
+
+func TestSyncErosUnlocksBackfillsErosLevelAchievement(t *testing.T) {
+	login := erosTestLogin("suit_Ines_3", "character_Ines", map[string]uint64{"gold": 9000}, erosTestFilm("suit_Ines_memory_6", 92000, true))
+	top, blocks, err := splitBlk2(login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, _, module, err := loginModule(blocks, erosModuleNumber)
+	if err != nil || idx < 0 {
+		t.Fatalf("load Eros module: idx=%d err=%v", idx, err)
+	}
+	entries, err := pbwire.Decode(module)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, field := range entries {
+		if field.Num != 1 || field.Wire != 2 || protoStringField(field.Data, 1) != "character_Ines" {
+			continue
+		}
+		character := gachaBytes(field.Data, 2)
+		character, ok := setVarintField(character, 4, 2)
+		if !ok {
+			t.Fatal("set Eros character level")
+		}
+		entries[i].Data, _ = pbwire.ReplaceBytes(entries[i].Data, 2, character)
+	}
+	blocks, err = setLoginModule(blocks, idx, erosModuleNumber, encodeFields(entries))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login = rebuildBlk2(top, blocks)
+
+	s := newErosTestServer(t, login)
+	synced, changed, err := s.syncErosUnlocks(login)
+	if err != nil || !changed {
+		t.Fatalf("backfill sync changed=%v err=%v", changed, err)
+	}
+	entry := achievementTestModule(t, synced)["3"]
+	if entry == nil || stageVar(entry, 9) != 1 || stageVar(entry, 14) != 1 {
+		t.Fatalf("LevelUpEros achievement not backfilled: %x", entry)
+	}
+	if again, changedAgain, err := s.syncErosUnlocks(synced); err != nil || changedAgain || !bytes.Equal(again, synced) {
+		t.Fatalf("backfill not idempotent: changed=%v err=%v", changedAgain, err)
+	}
+}
+
 func TestErosUnlockRejectsWithoutChangingState(t *testing.T) {
 	cases := []struct {
 		name, suitID, character, film string
@@ -289,7 +370,7 @@ func TestErosUnlockRejectsWithoutChangingState(t *testing.T) {
 		status                        int
 	}{
 		{"insufficient gift", "suit_Kart_3", "character_Kart", "suit_Kart_statue_6", map[string]uint64{"exp_eros_3": 10}, []erosPayment{{id: "exp_eros_3", type_: "BattleSuitGift", count: 11}}, http.StatusConflict},
-		{"unowned matching suit", "suit_Kart_1", "character_Kart", "suit_Kart_statue_6", map[string]uint64{"exp_eros_3": 12}, []erosPayment{{id: "exp_eros_3", type_: "BattleSuitGift", count: 12}}, http.StatusConflict},
+		{"unowned character", "suit_Misa_1", "character_Kart", "suit_Kart_statue_6", map[string]uint64{"exp_eros_3": 12}, []erosPayment{{id: "exp_eros_3", type_: "BattleSuitGift", count: 12}}, http.StatusConflict},
 		{"character mismatch", "suit_Kart_3", "character_Kart", "suit_Ines_statue_6", map[string]uint64{"exp_eros_3": 12}, []erosPayment{{id: "exp_eros_3", type_: "BattleSuitGift", count: 12}}, http.StatusBadRequest},
 		{"wrong gift type", "suit_Kart_3", "character_Kart", "suit_Kart_statue_6", map[string]uint64{"exp_eros_3": 12}, []erosPayment{{id: "exp_eros_3", type_: "Other", count: 12}}, http.StatusBadRequest},
 		{"empty payment", "suit_Kart_3", "character_Kart", "suit_Kart_statue_6", map[string]uint64{"exp_eros_3": 12}, []erosPayment{{id: "exp_eros_3", type_: "BattleSuitGift"}}, http.StatusBadRequest},
@@ -315,6 +396,15 @@ func TestErosUnlockRejectsWithoutChangingState(t *testing.T) {
 func TestErosPlayDoesNotReplayStaleModules(t *testing.T) {
 	login := erosTestLogin("suit_Kart_3", "character_Kart", map[string]uint64{"gold": 9000}, erosTestFilm("suit_Kart_statue_6", 45000, true))
 	s := newErosTestServer(t, login)
+	var err error
+	s.erosPlayBody, err = loadErosPlayTemplate(filepath.Join(t.TempDir(), "missing.proto"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile("../../data/replay/character_eros_play.proto")
+	if err != nil || !bytes.Equal(original, s.erosPlayBody) {
+		t.Fatalf("embedded Eros play template differs from captured response: %v", err)
+	}
 	response := erosTestRequest(t, s, "play", "character_Kart", "suit_Kart_statue_6", nil)
 	if response.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
@@ -326,7 +416,7 @@ func TestErosPlayDoesNotReplayStaleModules(t *testing.T) {
 		t.Fatal("Eros play response does not reflect the current Eros state")
 	}
 	modules := decodedDeltaModules(t, response.Body.Bytes())
-	if len(modules) != 1 || len(modules[22]) == 0 {
-		t.Fatalf("Eros play replayed unrelated modules: %v", modules)
+	if len(modules) < 2 || len(modules[22]) == 0 {
+		t.Fatalf("Eros play omitted official scene modules: %v", modules)
 	}
 }

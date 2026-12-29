@@ -7,6 +7,8 @@ import (
 )
 
 const (
+	firstStoryID      = "MainStageAvg01A"
+	stage101ID        = "MainStageEasy0101"
 	stage102ID        = "MainStageEasy0102"
 	stage103ID        = "MainStageEasy0103"
 	stageEasyChapter1 = "MainEasy1"
@@ -14,14 +16,15 @@ const (
 )
 
 // stageClearRequest matches the settlement shape observed in E28 (PATCH /stage/{id}):
-// #1 区域 "Main"、#3 关卡 id、#4 { #1: cleared=1, #2: 战斗统计 }。
+// #1 区域 "Main" 或 "Daily"、#3 关卡 id、#4 { #1: cleared=1, #2: 战斗统计 }。
 // 返回请求体里的关卡 id；非通关结算形态返回 false。
 func stageClearRequest(body []byte) (string, bool) {
-	if len(body) == 0 || protoStringField(body, 1) != "Main" {
+	region := protoStringField(body, 1)
+	if region != "Main" && region != "Daily" {
 		return "", false
 	}
 	id := protoStringField(body, 3)
-	if id == "" {
+	if id == "" || (region == "Daily") != strings.HasPrefix(id, "DailyStage") {
 		return "", false
 	}
 	fields, err := pbwire.Decode(body)

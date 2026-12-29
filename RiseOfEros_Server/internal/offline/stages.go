@@ -622,6 +622,10 @@ func (s *Server) handleStageSkip(w http.ResponseWriter, r *http.Request) {
 	if stageID == "" {
 		stageID = protoStringField(body, 3)
 	}
+	if isDailyStageRequest(stageID, body) {
+		s.handleDailyStage(w, r, body, stageID, true)
+		return
+	}
 	times := 1
 	for _, f := range mustFields(body) {
 		if f.Num == 5 && f.Wire == 0 && f.Var > 0 {
@@ -649,6 +653,10 @@ func (s *Server) handleStageResult(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/stage/")
 	if r.Method == http.MethodPatch {
 		reqBody, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if isDailyStageRequest(id, reqBody) {
+			s.handleDailyStage(w, r, reqBody, id, false)
+			return
+		}
 		reqID, clearShaped := stageClearRequest(reqBody)
 		if !clearShaped {
 			// 剧情（AVG）关通关没有战斗统计，请求体能形如 {#1 Main, #3 id, #4{#1:1}}。
@@ -660,9 +668,20 @@ func (s *Server) handleStageResult(w http.ResponseWriter, r *http.Request) {
 				target = reqID
 			}
 			s.mu.Lock()
+			_, alreadyDone := s.stageStars[guideStoryID]
+			guide := target == guideStoryID && reqID == target && s.usesFreshStart() && s.cleared102 && !s.cleared103 && !alreadyDone && len(s.stageUpdateByID[target]) > 0
+			if guide {
+				s.syncFirstChapterLocked()
+			}
 			delta, status, err := s.commitStageClearLocked(target, reqID, mathrand.Float64)
+			if guide && status == http.StatusOK {
+				s.syncStoryFlagLocked()
+			}
 			s.mu.Unlock()
 			if status == http.StatusOK && len(delta) > 0 {
+				if guide {
+					delta = withStoryTutorial(delta, s.projectTutorialDelta(s.stageUpdateByID[target]))
+				}
 				s.log.Info("stage clear settled", "stage", target, "req_bytes", len(reqBody), "resp_bytes", len(delta))
 				writeProto(w, delta)
 				return
@@ -680,9 +699,18 @@ func (s *Server) handleStageResult(w http.ResponseWriter, r *http.Request) {
 			if s.stageStars == nil {
 				s.stageStars = map[string]int{}
 			}
+			if id == firstStoryID && clearShaped && reqID == id && s.usesFreshStart() && !s.cleared102 {
+				s.stageStars[id] = 0 // 剧情无星，重登时以键存在为准。
+			}
+			if id == stage101ID && clearShaped && reqID == id {
+				s.stageStars[id] = stageClearStars
+			}
 			if id == stage102ID {
 				s.cleared102 = true
 				s.stageStars[stage102ID] = stageClearStars
+				if clearShaped && reqID == id {
+					s.syncFirstChapterLocked()
+				}
 			}
 			if id == stage103ID {
 				s.cleared103 = true
@@ -692,9 +720,13 @@ func (s *Server) handleStageResult(w http.ResponseWriter, r *http.Request) {
 			s.saveProgress()
 		}
 	}
-	if b, ok := s.stageUpdateByID[id]; ok && len(b) > 0 {
-		writeProto(w, b)
+	if strings.HasPrefix(id, "DailyStage") {
+		http.Error(w, "expected PATCH", http.StatusMethodNotAllowed)
 		return
 	}
-	writeProto(w, s.stageUpdateBody)
+	if b, ok := s.stageUpdateByID[id]; ok && len(b) > 0 {
+		writeProto(w, s.projectTutorialDelta(b))
+		return
+	}
+	writeProto(w, s.projectTutorialDelta(s.stageUpdateBody))
 }

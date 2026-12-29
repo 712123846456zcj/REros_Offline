@@ -24,8 +24,15 @@ import (
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
 )
 
-// UID 是离线模式下固定的玩家 UID（源自抓包 yaha_full seq25 的 jwt.aud）。
-const UID = "SKFY2PTDUQOJ6FZPGICG7DZGZU"
+// Use the template's profile ID for local metadata, not the account directory name.
+func templateUID(login []byte) string {
+	profile := gachaBytes(loginModuleBlock(login, 2), 2)
+	id := protoStringField(profile, 1)
+	if len(id) == 26 && id == protoStringField(profile, 2) && id == protoStringField(profile, 3) {
+		return id
+	}
+	return "OFFLINEPLAYERAAAAAAAAAAAAA"
+}
 
 // Server 是离线回放面：把抓包得到的原版响应按路径重放，并持久化玩家存档。
 type Server struct {
@@ -38,6 +45,7 @@ type Server struct {
 	cleared103   bool                    // E28: 收到符合已观察形态的 1-3 结算请求
 	cleared102   bool                    // 是否已提交过 1-2 战斗结果（PATCH /stage/MainStageEasy0102）
 	signedIn     bool                    // 是否已调用过 /sign_in/sign（E26）
+	guideStep    int                     // 1: artifact, 2: suit, 3: team persisted
 	gachaCount   int                     // /gacha/play 调用次数（决定回放第几发的响应）
 	gachaModes   map[string]gachaMode    // GM 卡池模式覆盖（pool id 或 "*"；state/gacha_modes.json）
 	stageStars   map[string]int          // stageId → 已结算星数（进度，落 progress.json.stages）
@@ -51,6 +59,7 @@ type Server struct {
 	equipmentSetIDs  map[string]bool                   // 合法套装 Id（equipment_set.csv）
 	divineBond       map[string]map[int]divineBondNode // 内置神绊节点、费用与前置条件
 	eros             *erosRules                        // 蜜室礼物、角色适配、胶片与解锁经验静态表
+	erosPlayBody     []byte                            // POST /eros/play 官方完整 delta 模板（seq28）
 	rev              uint64                            // 合成/改写 delta 响应尾部的修订号（field4），必须高于客户端当前值
 
 	loginBody              []byte            // 已把 #1 字段替换为本地签发 jwt 的 /login 响应
@@ -73,6 +82,7 @@ type Server struct {
 	missionRewardBody      []byte            // POST /player/mission/reward 响应（E23）
 	partialSignInBody      []byte            // GET /player/partial?proj=sign_ins 响应（未签到，E26）
 	partialSignInAfterBody []byte            // GET /player/partial?proj=sign_ins 响应（已签到，E26）
+	localPackEntry         []byte            // optional local Shop_PPack overlay (not persisted)
 	partialShopsBody       []byte            // GET /player/partial?proj=shops 响应（E26）
 	shopsVipBody           []byte            // partialShopsBody 按 VIP 等级重算 criteriaFulfill 的缓存
 	shopsVipLevel          uint64            // shopsVipBody 对应的 VIP 等级
@@ -95,7 +105,7 @@ type Server struct {
 	exchange               []ExchangeRow     // 货币兑换表（data/tables/item_exchange.csv）
 	playerLevels           []PlayerLevelRow  // 玩家等级表（data/tables/player_levels.csv）
 	stageExp               map[string]uint64 // 关卡通关经验（data/tables/stage_exp.csv）
-	giftboxes              map[string][]giftboxReward
+	giftboxes              map[string]giftboxDefinition
 	suitTotals             []uint64          // 战装等级累计经验阈值（battle_suit_exp_to_level.csv）
 	suitItemExp            map[string]uint64 // 战装经验道具 → 经验（battle_suit_exp_items.csv）
 }
@@ -112,12 +122,12 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	if s.log != nil {
 		s.log.Info("divine bond tables loaded", "suits", len(s.divineBond))
 	}
-	s.giftboxes, err = loadAccessoryGiftboxes()
+	s.giftboxes, err = loadGiftboxes()
 	if err != nil {
-		return nil, fmt.Errorf("load accessory giftbox table: %w", err)
+		return nil, fmt.Errorf("load giftbox table: %w", err)
 	}
 	if s.log != nil {
-		s.log.Info("accessory giftbox table loaded", "giftboxes", len(s.giftboxes))
+		s.log.Info("giftbox table loaded", "giftboxes", len(s.giftboxes))
 	}
 	s.eros, err = loadErosRules()
 	if err != nil {
@@ -141,13 +151,13 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	s.teamSetBody = read("team_set.proto")
 	s.teamSetEasy0102Body = read("team_set_easy0102.proto")
 	s.stageStartByID = map[string][]byte{
-		"MainStageAvg01A":   s.stageBody,
+		firstStoryID:        s.stageBody,
 		"MainStageEasy0101": read("stage_start_easy0101.proto"),
 		"MainStageEasy0102": read("stage_start_easy0102.proto"),
 		"MainStageAvg01B":   read("stage_start_avg01b.proto"),
 	}
 	s.stageUpdateByID = map[string][]byte{
-		"MainStageAvg01A":   s.stageUpdateBody,
+		firstStoryID:        s.stageUpdateBody,
 		"MainStageEasy0101": read("stage_easy0101.proto"),
 		"MainStageEasy0102": read("stage_easy0102.proto"),
 		"MainStageAvg01B":   read("stage_avg01b.proto"),
@@ -162,9 +172,21 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	s.gachaProbBody = read("gacha_probability_resident.proto")
 	s.playerCountsBody = read("player_counts.proto")
 	s.missionRewardBody = read("mission_reward.proto")
+	s.erosPlayBody, err = loadErosPlayTemplate(filepath.Join(replay, "character_eros_play.proto"))
+	if err != nil {
+		return nil, fmt.Errorf("load Eros play template: %w", err)
+	}
 	s.partialSignInBody = read("player_partial_sign_in.proto")
 	s.partialSignInAfterBody = read("player_partial_sign_in_after.proto")
 	s.partialShopsBody = read("player_partial_shops.proto")
+	voucherPages, err := loadLocalVoucherPages()
+	if err != nil {
+		return nil, fmt.Errorf("load local voucher table: %w", err)
+	}
+	s.partialShopsBody = appendLocalVoucherPages(s.partialShopsBody, voucherPages)
+	if err := s.configureOfflinePacks(filepath.Join(dataDir, "offline_packs.csv")); err != nil {
+		return nil, fmt.Errorf("offline packs: %w", err)
+	}
 	s.signInBody = read("sign_in.proto")
 	s.storageBody = read("storage.proto")
 	s.timeBody = read("time.proto")
@@ -184,6 +206,16 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	}
 	if b, err := os.ReadFile(filepath.Join(s.stateDir, "storage.proto")); err == nil && len(b) > 0 {
 		s.storageState = b
+	}
+	if migrated, changed := completeBlockedErosTutorial(s.storageState); changed {
+		path := filepath.Join(s.stateDir, "storage.proto")
+		if err := writeAtomicFile(s.stateDir, path, migrated); err != nil {
+			return nil, fmt.Errorf("persist Eros tutorial skip flag: %w", err)
+		}
+		s.storageState = migrated
+		if s.log != nil {
+			s.log.Info("skipped incomplete Eros tutorial", "flag", "ErosmenututorialFin_Finish")
+		}
 	}
 	s.loadProgress()
 	s.loadGachaModesLocked()
@@ -214,10 +246,18 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 		} else if changed {
 			s.loginBody = synced
 		}
+		recovered, moved, rerr := recoverPassExperience(s.loginBody)
+		if rerr != nil {
+			return nil, fmt.Errorf("recover pass experience: %w", rerr)
+		}
+		s.loginBody = recovered
 		if !bytes.Equal(b, s.loginBody) {
 			if err := s.writeLoginStateLocked(s.loginBody); err != nil {
 				return nil, fmt.Errorf("persist login state normalization: %w", err)
 			}
+		}
+		if moved != 0 {
+			s.log.Info("recovered pass experience", "event", passEvent026, "experience", moved)
 		}
 	} else if s.usesFreshStart() {
 		if err == nil {
@@ -239,6 +279,20 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 		}
 	}
 	return s, nil
+}
+
+func loadErosPlayTemplate(path string) ([]byte, error) {
+	if body, err := os.ReadFile(path); err == nil && len(body) > 0 {
+		return body, nil
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(embeddedErosPlayGZIP))
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	return io.ReadAll(reader)
 }
 
 func (s *Server) prepareLoginSnapshot(body []byte, fresh bool) []byte {
@@ -282,8 +336,9 @@ func (s *Server) initToken() error {
 	if _, err := rand.Read(jti); err != nil {
 		return err
 	}
+	uid := templateUID(s.loginBody)
 	payload, _ := json.Marshal(map[string]string{
-		"aud": UID,
+		"aud": uid,
 		"jti": base64.StdEncoding.EncodeToString(jti),
 		"xpt": sl.AccessToken,
 	})
@@ -302,7 +357,7 @@ func (s *Server) initToken() error {
 	} else {
 		s.log.Warn("login.proto 未找到 #1 字段，沿用原始 token")
 	}
-	s.log.Info("offline token issued", "uid", UID, "has_sdk_token", sl.AccessToken != "")
+	s.log.Info("offline token issued", "uid", uid, "has_sdk_token", sl.AccessToken != "")
 	return nil
 }
 
@@ -311,6 +366,20 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
+		s.syncFirstChapterLocked()
+		// 1-1 教学队伍回放会引用 suit_Kart_1；客户端在 /login 时就把模块 5
+		// 载入本地，若等 /team/set 才补发，客户端构造战斗波次仍会 KeyNotFound。
+		if s.usesFreshStart() && !s.cleared102 {
+			if err := s.ensureTutorialAwardLocked(5, s.gachaPlay2Body, "suit_Kart_1"); err != nil {
+				s.log.Warn("tutorial kart suit seed failed", "err", err)
+			}
+		}
+		step := s.guideStep
+		if err := s.syncGuideDrawsLocked(s.cleared102); err != nil {
+			s.log.Warn("tutorial awards sync failed", "err", err)
+		} else if step != s.guideStep {
+			s.saveProgressLocked()
+		}
 		// 蜜室状态必须先归一化并落盘，再做章节投影；否则下一次赠礼/播放
 		// 会从旧 loginBody 重新生成模块 22，把人物解锁和胶片前置条件回退。
 		if synced, changed, err := s.syncErosUnlocks(s.loginBody); err == nil && changed {
@@ -322,7 +391,7 @@ func (s *Server) Handler() http.Handler {
 		ids := s.clearedStageIDsLocked()
 		projected := projectLoginStageIDs(body, ids...)
 		s.mu.Unlock()
-		writeProto(w, projected)
+		writeProto(w, s.projectLoginPacks(projected))
 	})
 	mux.HandleFunc("/player/storage", s.handleStorage)
 	mux.HandleFunc("/time", func(w http.ResponseWriter, r *http.Request) {
@@ -403,6 +472,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/gacha/reward", s.handleGachaReward)
 	// 商店购买（E31）：凭证兑换箱等走 POST /shop/buy，按 /player/partial?proj=shops 的页内商品扣费发奖。
 	mux.HandleFunc("/shop/buy", s.handleShopBuy)
+	mux.HandleFunc("/main_campaign/redeem_star", s.progressHandler(s.redeemMainStarsLocked))
+	mux.HandleFunc("/player/equipment/{uid}/upgrade", s.progressHandler(s.upgradeEquipmentLocked))
+	mux.HandleFunc("/player/pass/reward", s.handlePassReward)
 	mux.HandleFunc("/v1/giftbox/redeem/", s.handleGiftboxRedeem)
 	// 货币兑换（ItemExchange 表，如 神之玉→梦之晶）：POST /player/exchange。
 	mux.HandleFunc("/player/exchange", s.handlePlayerExchange)
@@ -416,9 +488,10 @@ func (s *Server) Handler() http.Handler {
 	})
 	// 玩家计数/任务奖励（E23）。
 	mux.HandleFunc("/player/counts", func(w http.ResponseWriter, r *http.Request) {
-		writeProto(w, s.playerCountsBody)
+		writeProto(w, s.projectReplayNickname(s.playerCountsBody))
 	})
 	mux.HandleFunc("/player/mission/reward", s.handleMissionReward)
+	mux.HandleFunc("/player/achieve_mission/reward", s.handleAchievementReward)
 	// 大厅进入章节时的投影数据（E20）；按教学进度返回通关态投影（E22/E23），避免教程循环。
 	// E26：按 proj 参数分派签到/商店投影，避免客户端拿章节投影解析失败而长转圈。
 	mux.HandleFunc("/player/partial", func(w http.ResponseWriter, r *http.Request) {
@@ -456,6 +529,8 @@ func (s *Server) Handler() http.Handler {
 		flags := s.tutorialFlags()
 		s.mu.Lock()
 		cleared, cleared102 := s.cleared, s.cleared102
+		tutorial := s.usesFreshStart() && !s.cleared103
+		login := s.loginBody
 		ids := s.clearedStageIDsLocked()
 		s.mu.Unlock()
 		body := s.partialBody
@@ -467,10 +542,14 @@ func (s *Server) Handler() http.Handler {
 		case cleared || strings.Contains(flags, "GachaOnce"):
 			body = s.partialAfterBody
 		}
+		// 回放的章节底图已通关 1-1 甚至剧情 B，不能靠叠加进度撤销。
+		if tutorial {
+			body = replaceDeltaModule(body, 11, loginModuleBlock(login, 11))
+		}
 		if len(ids) > 0 {
 			body, _ = projectCampaignClears(body, ids...)
 		}
-		writeProto(w, body)
+		writeProto(w, projectDailyCampaign(projectClaimedStars(body, login), login))
 	})
 	// 蜜室礼物使用与胶片播放（E25）：按实际香水数量更新当前模块 3/22，不合入旧回放模块。
 	mux.HandleFunc("/player/character/", func(w http.ResponseWriter, r *http.Request) {
@@ -495,6 +574,7 @@ func (s *Server) Handler() http.Handler {
 			if len(body) == 0 {
 				body = s.gachaPlay2Body
 			}
+			body = s.projectReplayNickname(body)
 			s.log.Info("character fallback", "path", p, "len", len(body))
 			writeProto(w, body)
 		}
@@ -512,6 +592,7 @@ func (s *Server) Handler() http.Handler {
 		writeProto(w, body)
 	})
 	// 门户（Erolabs 登录页）最小占位。
+	mux.HandleFunc(sdkWalletPath, s.handleSDKWallet)
 	mux.HandleFunc("/api/v2/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"code":0,"message":"ok"}`))
@@ -522,25 +603,11 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		apiLog := r.Method == http.MethodGet || r.Method == http.MethodPut || r.Method == http.MethodPost || r.Method == http.MethodDelete || r.Method == http.MethodPatch
-		if apiLog {
-			s.log.Info("offline api", "method", r.Method, "host", r.Host, "path", r.URL.Path,
-				"query", r.URL.RawQuery, "len", r.ContentLength, "ua", r.Header.Get("User-Agent"),
-				"hdrs", headerSummary(r.Header))
-		}
-		if apiLog && r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) {
-			rb, _ := io.ReadAll(io.LimitReader(r.Body, 128<<10))
-			_ = r.Body.Close()
-			r.Body = io.NopCloser(bytes.NewReader(rb))
-			h := hex.EncodeToString(rb)
-			if len(h) > 600 {
-				h = h[:600] + "…"
-			}
-			s.log.Info("offline api body", "method", r.Method, "path", r.URL.Path, "req_bytes", len(rb), "hex", h)
-		}
+		// 只记路由和计时；登录头、查询串和请求体可能含客户端凭据。
 		tw := &timingWriter{ResponseWriter: w}
 		mux.ServeHTTP(tw, r)
 		if apiLog {
-			s.log.Info("offline api done", "method", r.Method, "path", r.URL.Path, "query", r.URL.RawQuery,
+			s.log.Info("offline api done", "method", r.Method, "path", r.URL.Path, "req_bytes", r.ContentLength,
 				"status", tw.statusCode(), "bytes", tw.n, "dur_ms", time.Since(start).Milliseconds())
 		}
 	})
@@ -603,6 +670,9 @@ func tutorialFlagsOf(state []byte) string {
 		return ""
 	}
 	v := vals["TUTORIAL_FLAG_DATA"]
+	if flags, ok := tutorialFlagList(v); ok {
+		return strings.Join(flags, ",")
+	}
 	if len(v) < 3 || v[0] != '!' {
 		return ""
 	}
@@ -638,15 +708,19 @@ func (s *Server) applyCharacterDelta(delta []byte) []byte {
 		return delta
 	}
 	s.mu.Lock()
+	// 回放的未通关日常节点不能覆盖模块 16 的已发奖标记。
+	delta = projectDailyCampaign(delta, s.loginBody)
+	for _, mod := range []int{8, 11, passModule} {
+		delta = replaceDeltaModule(delta, mod, loginModuleBlock(s.loginBody, mod))
+	}
 	merged, err := mergeLoginModules(s.loginBody, delta)
 	if err == nil {
 		err = s.writeLoginStateLocked(merged)
 	}
 	var body []byte
 	if err == nil {
-		if blk := loginModuleBlock(merged, 2); len(blk) > 0 {
-			body = replaceDeltaModule(delta, 2, blk)
-		}
+		body = replaceDeltaModule(delta, 2, loginModuleBlock(merged, 2))
+		body = replaceDeltaModule(body, 3, loginModuleBlock(merged, 3))
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -654,9 +728,9 @@ func (s *Server) applyCharacterDelta(delta []byte) []byte {
 		return delta
 	}
 	if len(body) == 0 {
-		return delta
+		body = delta
 	}
-	return body
+	return s.projectLocalPacks(body)
 }
 
 // loginModuleBlock 取登录快照里某模块号的原始块（外层是 { 模块号: 模块消息 } 的包装字节）。
@@ -933,6 +1007,7 @@ type progress struct {
 	Stages     map[string]int `json:"stages,omitempty"`
 	SignedIn   bool           `json:"signed_in"`
 	GachaCount int            `json:"gacha_count"`
+	GuideStep  int            `json:"guide_step,omitempty"`
 }
 
 func (s *Server) progressPath() string {
@@ -940,6 +1015,7 @@ func (s *Server) progressPath() string {
 }
 
 func (s *Server) loadProgress() {
+	s.guideStep = 0
 	s.cleared, s.cleared102, s.cleared103, s.signedIn, s.gachaCount = false, false, false, false, 0
 	s.stageStars = map[string]int{}
 	b, err := os.ReadFile(s.progressPath())
@@ -955,6 +1031,7 @@ func (s *Server) loadProgress() {
 	s.cleared103 = p.Cleared103
 	s.signedIn = p.SignedIn
 	s.gachaCount = p.GachaCount
+	s.guideStep = p.GuideStep
 	for id, stars := range p.Stages {
 		s.stageStars[id] = stars
 	}
@@ -991,7 +1068,7 @@ func (s *Server) saveProgress() {
 }
 
 func (s *Server) saveProgressLocked() {
-	p := progress{Cleared: s.cleared, Cleared102: s.cleared102, Cleared103: s.cleared103, Stages: s.stageStars, SignedIn: s.signedIn, GachaCount: s.gachaCount}
+	p := progress{Cleared: s.cleared, Cleared102: s.cleared102, Cleared103: s.cleared103, Stages: s.stageStars, SignedIn: s.signedIn, GachaCount: s.gachaCount, GuideStep: s.guideStep}
 	if err := os.MkdirAll(s.stateDir, 0o755); err != nil {
 		s.log.Warn("save progress mkdir failed", "err", err)
 		return
@@ -1031,22 +1108,6 @@ func protoStringField(b []byte, num int) string {
 		}
 	}
 	return ""
-}
-
-// headerSummary 把请求头压成一行，便于排查客户端发送的协议头。
-func headerSummary(h http.Header) string {
-	var b strings.Builder
-	for k, vs := range h {
-		if len(vs) == 0 {
-			continue
-		}
-		v := vs[0]
-		if len(v) > 160 {
-			v = v[:160] + "…"
-		}
-		fmt.Fprintf(&b, "%s=%s; ", k, v)
-	}
-	return b.String()
 }
 
 // HostOf 返回请求 Host 去掉端口后的主机名（小写）。
@@ -1242,4 +1303,25 @@ func mergeInventoryModules(dst, src []byte) ([]byte, error) {
 		}
 	}
 	return nil, nil
+}
+
+// Captured tutorial rewards may include tutorial-only items. Keep them visible
+// without replacing the user's inventory, pass or catalog with the recording.
+func (s *Server) projectTutorialDelta(delta []byte) []byte {
+	s.mu.Lock()
+	login, account := s.loginBody, s.offlineAccount
+	s.mu.Unlock()
+	delta = projectReplayNickname(delta, account)
+	inventory := loginModuleBlock(login, 3)
+	out, _ := rewriteProjectionChildren(delta, 2, func(block []byte) ([]byte, bool) {
+		if len(inventory) == 0 || gachaBytes(block, 3) == nil {
+			return block, false
+		}
+		if merged, err := mergeInventoryModules(inventory, block); err == nil && len(merged) > 0 {
+			return merged, true
+		}
+		return inventory, true
+	})
+	out = replaceDeltaModule(out, passModule, loginModuleBlock(login, passModule))
+	return s.projectLocalPacks(projectClaimedStars(projectDailyCampaign(out, login), login))
 }

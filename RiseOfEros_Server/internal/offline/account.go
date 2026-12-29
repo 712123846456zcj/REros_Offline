@@ -710,7 +710,7 @@ func addMail(login, fallbackTemplate []byte, title, body string, items []MailIte
 		case 18:
 			out = pbwire.AppendBytes(out, 18, []byte(body))
 		case 15:
-			out = pbwire.AppendBytes(out, 15, []byte("gm_mail:"+id+":true:all:"+UID))
+			out = pbwire.AppendBytes(out, 15, []byte("gm_mail:"+id+":true:all:"+templateUID(login)))
 		case 16:
 			out = pbwire.AppendBytes(out, 16, []byte("gm:"+id))
 		case 8, 9:

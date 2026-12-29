@@ -21,6 +21,19 @@ func (s *Server) handleTeamSet(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	if !s.cleared102 && len(s.teamSetEasy0102Body) > 0 {
+		if err := s.ensureTutorialAwardLocked(5, s.gachaPlay2Body, "suit_Kart_1"); err != nil {
+			s.mu.Unlock()
+			writeErr(w, err)
+			return
+		}
+		if err := s.syncGuideDrawsLocked(true); err != nil {
+			s.mu.Unlock()
+			writeErr(w, err)
+			return
+		}
+		if s.guideStep == 3 {
+			s.saveProgressLocked()
+		}
 		body := s.teamSetEasy0102Body
 		s.mu.Unlock()
 		s.log.Info("team set (tutorial replay)", "req_bytes", len(reqBody), "resp_bytes", len(body))

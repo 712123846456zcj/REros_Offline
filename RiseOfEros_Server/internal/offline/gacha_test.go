@@ -552,3 +552,23 @@ func TestGachaAffordableRefresh(t *testing.T) {
 		t.Fatal("Event052 single should turn false with 0 gems")
 	}
 }
+
+func TestNewBattleSuitHasClientSlotKeysBeforeRestart(t *testing.T) {
+	s := gachaFixture(t)
+	r := gachaReward{id: "suit_Erin_halloween_1", kind: "BattleSuit", count: 1}
+	state, revealed, err := makeGachaInstance(s.gachaPlay2Body, r, r.id, "3", 1767000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range [][]byte{state, revealed} {
+		kv := itemCustomDataMap(body)
+		for _, k := range equipSlotLegacy {
+			if v, found := kv[k]; !found || v != "" {
+				t.Fatalf("new suit slot %s = %q, found %t", k, v, found)
+			}
+		}
+		if normalizeSuitSlots(kv) {
+			t.Fatal("new suit would need slot migration on restart")
+		}
+	}
+}
