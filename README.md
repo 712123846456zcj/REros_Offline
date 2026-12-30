@@ -36,4 +36,23 @@ go build -trimpath -o bin/riseofeseros.exe ./cmd/riseofeseros
 - 公开源码仅包含服务端。离线登录器与客户端补丁仅随整合发行包提供，不入 Git；登录器只认同级目录中的 `RiseOfEros_client/RiseOfEros.exe` 与 `RiseOfEros_Server/riseofeseros.exe`，不用配置路径。
 - 从源码编译不等于安装完整游戏：还需要兼容的客户端补丁及服务端启动数据。Git 仓库不包含原版客户端整包或个人存档。
 
+## 反馈问题与日志
+
+遇到问题请在 [Issues](https://github.com/712123846456zcj/REros_Offline/issues) 反馈，并附上以下信息：
+
+1. **版本**：发行包文件名（如 `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip`）以及是否已覆盖离线补丁。
+2. **问题**：出现在哪个页面/哪个操作、复现步骤、截图。
+3. **日志**（尽量两个都带上）：
+
+| 日志 | 位置 | 说明 |
+|------|------|------|
+| 服务端日志 | `RiseOfEros_Server\launcher-server.log` | 整合包根目录下的 `RiseOfEros_Server` 文件夹里，由登录器启动服务端时写出；服务端报错、端口冲突、接口异常都看这里。从源码手工启动服务端时直接输出在终端。 |
+| 客户端日志 | `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros\Player.log` | 本次运行的客户端日志；同目录的 `Player-prev.log` 是上一次运行的日志，卡死/闪退后重启过的请两个都带上。 |
+
+快速打开客户端日志目录：按 `Win + R`，粘贴 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros` 回车，即可看到 `Player.log` 和 `Player-prev.log`。
+
+- 日志文件可以直接拖进 Issue 输入框（`.log` / `.txt`，或压缩成 `.zip` 后拖入）；不方便传文件就把最后 100 行左右复制进代码块。
+- 排查端口占用时，可在命令提示符运行 `netstat -ano | findstr "7777 8080 8082 8443"`，把输出一起贴上来。
+- 日志里可能带有本机用户名、安装路径等信息，贴之前可自行检查。
+
 本项目与游戏官方无关。游戏素材和商标归原权利人所有。

@@ -29,4 +29,23 @@ Apply the offline patch by closing the game and launcher, then extracting every 
 - This repository publishes only the server source. The offline launcher and client patch are distributed with the bundle, not in Git. The launcher looks only for `RiseOfEros_client/RiseOfEros.exe` and `RiseOfEros_Server/riseofeseros.exe` next to itself; no path configuration is needed.
 - Building from source does not install the complete game. A compatible client patch and server bootstrap data are still needed. The repository does not include the full original client or personal saves.
 
+## Feedback and logs
+
+Please report problems in [Issues](https://github.com/712123846456zcj/REros_Offline/issues) and include:
+
+1. **Version**: release file name (for example `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip`) and whether the offline patch is applied.
+2. **Problem**: which page or action, steps to reproduce, screenshots.
+3. **Logs** (attach both when possible):
+
+| Log | Location | Notes |
+|-----|----------|-------|
+| Server log | `RiseOfEros_Server\launcher-server.log` | In the `RiseOfEros_Server` folder under the bundle root, written while the launcher runs the server; check here for server errors, port conflicts and failed routes. When starting the server from source it prints to the terminal. |
+| Client log | `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros\Player.log` | Log of the current run; `Player-prev.log` in the same folder is the previous run. After a freeze or crash followed by a restart, include both. |
+
+Open the client log folder with `Win + R` and paste `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros`.
+
+- Drag the log files into the issue box (`.log` / `.txt`, or a `.zip`); if you prefer not to attach files, paste the last ~100 lines into a code block.
+- For port conflicts, also paste the output of `netstat -ano | findstr "7777 8080 8082 8443"`.
+- Logs may contain your local username or install path; take a quick look before posting.
+
 This project is not affiliated with the game’s developers or publishers. Game assets and trademarks belong to their respective owners.

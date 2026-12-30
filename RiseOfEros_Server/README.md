@@ -30,6 +30,8 @@ powershell -NoProfile -File .\RiseOfEros_Server\scripts\build.ps1
 - HTTP 管理面 `http://127.0.0.1:8080/healthz` → `{"status":"ok"}`
 - 游戏协议面 `127.0.0.1:7777`（当前为裸读探针：记录客户端首包 hex 到日志）
 
+日志写到标准输出/标准错误：手工运行直接显示在终端；由 `RiseOfEros.OfflineLauncher.exe` 启动时，会被重定向写入与 `riseofeseros.exe` 同目录的 `launcher-server.log`。反馈问题时请附上该文件（或终端输出）。客户端日志在 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros\Player.log`（上一次启动为同目录的 `Player-prev.log`）。
+
 ## 配置 `configs/config.json`
 
 ```json

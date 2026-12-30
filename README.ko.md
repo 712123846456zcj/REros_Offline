@@ -29,4 +29,23 @@ Rise of Eros 원본 클라이언트를 내 PC의 서버에 연결해 플레이�
 - 공개 소스는 서버뿐입니다. 오프라인 런처와 클라이언트 패치는 통합 배포판에만 포함되며 Git에는 포함되지 않습니다. 런처는 같은 폴더 아래의 `RiseOfEros_client/RiseOfEros.exe`와 `RiseOfEros_Server/riseofeseros.exe`만 찾으므로 경로를 설정할 필요가 없습니다.
 - 소스를 빌드하는 것만으로 전체 게임이 설치되지는 않습니다. 호환되는 클라이언트 패치와 서버 초기 데이터가 별도로 필요합니다. 저장소에는 원본 클라이언트 전체나 개인 저장 데이터가 포함되지 않습니다.
 
+## 피드백과 로그
+
+문제가 있으면 [Issues](https://github.com/712123846456zcj/REros_Offline/issues)에 아래 내용을 함께 남겨 주세요:
+
+1. **버전**: 배포 파일 이름(예: `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip`)과 오프라인 패치 적용 여부.
+2. **문제**: 어느 화면/동작에서 발생했는지, 재현 단계, 스크린샷.
+3. **로그** (가능하면 둘 다):
+
+| 로그 | 위치 | 설명 |
+|------|------|------|
+| 서버 로그 | `RiseOfEros_Server\launcher-server.log` | 통합 패키지 루트의 `RiseOfEros_Server` 폴더 안. 런처가 서버를 실행하는 동안 기록됩니다. 서버 오류, 포트 충돌, API 이상은 여기서 확인하세요. 소스에서 직접 실행하면 터미널에 출력됩니다. |
+| 클라이언트 로그 | `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros\Player.log` | 이번 실행의 클라이언트 로그. 같은 폴더의 `Player-prev.log`는 이전 실행 로그입니다. 멈춤/크래시 후 재시작했다면 둘 다 첨부하세요. |
+
+클라이언트 로그 폴더는 `Win + R`에 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros`를 붙여 넣고 Enter를 누르면 열립니다.
+
+- 로그 파일은 Issue 입력란에 끌어다 놓을 수 있습니다(`.log` / `.txt` 또는 `.zip`). 첨부가 어려우면 마지막 100줄 정도를 코드 블록에 붙여 주세요.
+- 포트 충돌 확인 시 명령 프롬프트에서 `netstat -ano | findstr "7777 8080 8082 8443"`을 실행하고 출력도 함께 붙여 주세요.
+- 로그에는 로컬 사용자 이름이나 설치 경로가 포함될 수 있으니 올리기 전에 확인하세요.
+
 이 프로젝트는 게임 개발사 및 배급사와 무관합니다. 게임 리소스와 상표는 각 권리자에게 귀속됩니다.
