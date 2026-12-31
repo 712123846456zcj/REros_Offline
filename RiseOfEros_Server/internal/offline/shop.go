@@ -251,7 +251,20 @@ func (s *Server) commitShopBuyWithNonceLocked(reqBody []byte, now, nonce uint64)
 		}
 	}
 	rewards := com.grantItems()
-	if com.Cost.ID == "" || len(rewards) == 0 {
+	growthFund, growthFundPaid, growthErr := growthFundPurchaseState(s.loginBody, commodityID)
+	if growthErr != nil {
+		return nil, http.StatusBadRequest, fmt.Errorf("shop buy: %w", growthErr)
+	}
+	if growthFund {
+		if growthFundPaid {
+			return nil, http.StatusConflict, errGrowthFundAlreadyPaid
+		}
+		if count > 1 {
+			return nil, http.StatusBadRequest, errors.New("shop buy: growth fund count must be 1")
+		}
+	}
+	monthlyCardKey, isMonthlyCard := monthlyCardKeyForCommodity(s.loginBody, commodityID)
+	if com.Cost.ID == "" || (len(rewards) == 0 && !growthFund) {
 		return nil, http.StatusBadRequest, errors.New("shop buy: commodity has no cost or reward")
 	}
 
@@ -309,7 +322,59 @@ func (s *Server) commitShopBuyWithNonceLocked(reqBody []byte, now, nonce uint64)
 			}
 		}
 	}
+	if growthFund {
+		activated, err := activateGrowthFundInLogin(txn.login, commodityID)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errGrowthFundAlreadyPaid) {
+				status = http.StatusConflict
+			} else if errors.Is(err, errGrowthFundNotFound) || errors.Is(err, errGrowthFundMalformed) || errors.Is(err, errGrowthFundNoRewards) {
+				status = http.StatusBadRequest
+			}
+			return nil, status, err
+		}
+		if err := applyGrantLoginModule(txn, growthFundModule, activated); err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+	}
+	if isMonthlyCard {
+		activated, key, err := activateMonthlyCardInLogin(txn.login, monthlyCardKey, now, count)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errMonthlyCardNotFound) || errors.Is(err, errMonthlyCardInactive) || errors.Is(err, errMonthlyCardDuplicate) {
+				status = http.StatusBadRequest
+			} else if errors.Is(err, errMonthlyCardMaxDuration) {
+				status = http.StatusConflict
+			}
+			return nil, status, err
+		}
+		activated, _, err = addMonthlyCardDayMail(activated, key, now)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+		if err := applyGrantLoginModule(txn, 17, activated); err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+		if err := applyGrantLoginModule(txn, 10, activated); err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+	}
 	return txn.commit(nonce)
+}
+
+// applyGrantLoginModule adopts updated login and stages one module for commit.
+func applyGrantLoginModule(tx *itemGrant, mod int, updated []byte) error {
+	_, blocks, err := splitBlk2(updated)
+	if err != nil {
+		return err
+	}
+	_, _, module, err := loginModule(blocks, mod)
+	if err != nil || len(module) == 0 {
+		return fmt.Errorf("grant module %d unavailable", mod)
+	}
+	tx.login = updated
+	tx.modules[mod] = append([]byte(nil), module...)
+	return nil
 }
 
 // handleShopBuy 处理商店购买：POST /shop/buy（凭证兑换箱 / 自选 SSR 箱走这里）。

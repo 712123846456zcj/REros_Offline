@@ -468,6 +468,17 @@ func (s *Server) Handler() http.Handler {
 				}
 			}
 		}
+		// 生效中的月卡每天补发一封权益邮件（按 月卡+日期+UID 幂等），离线端不依赖在线发奖服务。
+		if mailed, changed, err := ensureMonthlyCardMails(s.loginBody, time.Now()); err != nil {
+			s.log.Warn("monthly card daily mail failed", "err", err)
+		} else if changed {
+			if werr := s.writeLoginStateLocked(mailed); werr != nil {
+				s.log.Warn("monthly card daily mail persist failed", "err", werr)
+			} else {
+				s.loginBody = mailed
+				s.log.Info("monthly card daily mail granted", "date", time.Now().Format("2006-01-02"))
+			}
+		}
 		body := s.loginBody
 		ids := s.clearedStageIDsLocked()
 		projected := projectLoginStageIDs(body, ids...)
@@ -551,6 +562,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/stage_skip", s.handleStageSkip)
 	// 编队设置：教学阶段回放抓包，通关 1-2 之后真实写回模块 4（见 team.go）。
 	mux.HandleFunc("/team/set", s.handleTeamSet)
+	// 断空塔配队/排行榜（见 tower.go）：模块 23 TowerTeams 与常驻排行榜骨架。
+	mux.HandleFunc("/tower_team/set", s.handleTowerTeamSet)
+	mux.HandleFunc("/tower/leaderboard", s.handleTowerLeaderboard)
 	// 抽卡（E23）：按调用次数回放第 1/2 发结果；抽卡成功即把教学状态推进到 1-2（线上由客户端 PUT 写回）。
 	// 抽卡（E23/E27）：通用、指定卡池（/gacha/play/{pool}）与配件召唤（/gacha_accessory/play/{pool}）走同一套回放。
 	mux.HandleFunc("/gacha/play", s.handleGachaPlay)
@@ -564,12 +578,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/gacha/reward", s.handleGachaReward)
 	// 商店购买（E31）：凭证兑换箱等走 POST /shop/buy，按 /player/partial?proj=shops 的页内商品扣费发奖。
 	mux.HandleFunc("/shop/buy", s.handleShopBuy)
+	// 成长基金购买走 /shop/buy（模块 51 解锁），奖励领取走 POST /player/growth_fund/reward。
+	mux.HandleFunc("/player/growth_fund/reward", s.progressHandler(s.stageGrowthFundReward))
+	// 月卡购买在 /shop/buy 写模块 17 并补发每日邮件；手动领取走 POST /monthly_card/collect/{id}。
+	mux.HandleFunc("/monthly_card/collect/", s.handleMonthlyCardCollect)
 	mux.HandleFunc("/main_campaign/redeem_star", s.progressHandler(s.redeemMainStarsLocked))
 	mux.HandleFunc("/player/equipment/{uid}/upgrade", s.progressHandler(s.upgradeEquipmentLocked))
+	mux.HandleFunc("/player/eros_spotlight/rooms/unlock", s.progressHandler(s.unlockErosSpotlightRoomLocked))
 	mux.HandleFunc("/player/pass/reward", s.handlePassReward)
 	mux.HandleFunc("/v1/giftbox/redeem/", s.handleGiftboxRedeem)
 	// 货币兑换（ItemExchange 表，如 神之玉→梦之晶）：POST /player/exchange。
 	mux.HandleFunc("/player/exchange", s.handlePlayerExchange)
+	// 神器/装备批量出售（ItemExchangeRequests）：POST /player/exchanges。
+	mux.HandleFunc("/player/exchanges", s.progressHandler(s.stagePlayerExchanges))
 	// 邮箱领取：POST /player/mailbox/redeem（repeated #1 = 邮件 id 列表）。
 	mux.HandleFunc("/player/mailbox/redeem", s.handleMailboxRedeem)
 	// 邮箱删除已读：DELETE /player/mailbox（删除 #9 read=1 或 #8 itemGiven=1 的邮件）。

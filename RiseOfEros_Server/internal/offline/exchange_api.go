@@ -26,6 +26,7 @@ import (
 type exchangeItem struct {
 	id, typ string
 	qty     uint64
+	uid     string
 }
 
 func parseExchangeItem(raw []byte) (exchangeItem, error) {
@@ -42,6 +43,8 @@ func parseExchangeItem(raw []byte) (exchangeItem, error) {
 			it.typ = string(f.Data)
 		case 3:
 			it.qty = f.Var
+		case 4:
+			it.uid = string(f.Data)
 		}
 	}
 	return it, nil

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
@@ -626,6 +627,27 @@ func parseMail(b []byte) Mail {
 	return m
 }
 
+const (
+	offlineMailNotice = "【离线服务端】本邮件由本地离线服务端自动发放。"
+	offlineMailFooter = "by LLMwithAiMaoster\n项目完全免费开源,请勿上当受骗.\n开源地址:https://github.com/712123846456zcj/REros_Offline"
+)
+
+// decorateOfflineMailBody 统一给所有邮件正文加离线服务端声明与项目约定落款。
+// 已含落款的正文原样返回，避免重复追加（例如 GM 手工粘贴带落款的正文）。
+func decorateOfflineMailBody(body string) string {
+	body = strings.TrimSpace(body)
+	if strings.Contains(body, offlineMailFooter) {
+		if strings.Contains(body, offlineMailNotice) {
+			return body
+		}
+		return offlineMailNotice + "\n\n" + body
+	}
+	if body == "" {
+		return offlineMailNotice + "\n\n" + offlineMailFooter
+	}
+	return offlineMailNotice + "\n\n" + body + "\n\n" + offlineMailFooter
+}
+
 // AddMail 在 /login 邮箱子块追加一封邮件（克隆模板邮件并改写字段）。
 func AddMail(login []byte, title, body string, items []MailItem, expireDays int) ([]byte, Mail, error) {
 	return addMail(login, nil, title, body, items, expireDays)
@@ -639,6 +661,7 @@ func addMail(login, fallbackTemplate []byte, title, body string, items []MailIte
 // non-empty they replace the default GM dedupe key and sender so system mail
 // (daily offline supply) can be recognized idempotently across restarts.
 func addMailWithMeta(login, fallbackTemplate []byte, title, body string, items []MailItem, expireDays int, uniqueKey, sender string) ([]byte, Mail, error) {
+	body = decorateOfflineMailBody(body)
 	top, blk2, err := splitBlk2(login)
 	if err != nil {
 		return login, Mail{}, err
@@ -681,6 +704,8 @@ func addMailWithMeta(login, fallbackTemplate []byte, title, body string, items [
 
 	var out []byte
 	wroteItems := false
+	wroteTitle := false
+	wroteBody := false
 	if len(tpl) > 0 {
 		tfs, err := pbwire.Decode(tpl)
 		if err != nil {
@@ -709,8 +734,10 @@ func addMailWithMeta(login, fallbackTemplate []byte, title, body string, items [
 				out = pbwire.AppendUvarint(out, 14, now)
 			case 17:
 				out = pbwire.AppendBytes(out, 17, []byte(title))
+				wroteTitle = true
 			case 18:
 				out = pbwire.AppendBytes(out, 18, []byte(body))
+				wroteBody = true
 			case 15:
 				key := uniqueKey
 				if key == "" {
@@ -756,6 +783,14 @@ func addMailWithMeta(login, fallbackTemplate []byte, title, body string, items [
 		}
 		out = pbwire.AppendBytes(out, 16, []byte(from))
 		out = pbwire.AppendBytes(out, 17, []byte(title))
+		out = pbwire.AppendBytes(out, 18, []byte(body))
+		wroteTitle = true
+		wroteBody = true
+	}
+	if !wroteTitle {
+		out = pbwire.AppendBytes(out, 17, []byte(title))
+	}
+	if !wroteBody {
 		out = pbwire.AppendBytes(out, 18, []byte(body))
 	}
 	if !wroteItems {

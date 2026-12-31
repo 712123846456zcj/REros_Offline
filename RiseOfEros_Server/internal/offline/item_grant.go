@@ -222,7 +222,7 @@ func (t *itemGrant) commit(nonce uint64) ([]byte, int, error) {
 			delta = appendModuleDelta(delta, blocks, mod)
 		}
 	}
-	for _, mod := range []int{5, 6, 7, 8, erosModuleNumber, passModule, outfitsModuleNumber} {
+	for _, mod := range []int{5, 6, 7, 8, erosModuleNumber, erosSpotlightModuleNumber, passModule, outfitsModuleNumber, 10, 17, growthFundModule} {
 		if !bytes.Equal(loginModuleBlock(s.loginBody, mod), loginModuleBlock(updated, mod)) {
 			delta = appendModuleDelta(delta, blocks, mod)
 		}

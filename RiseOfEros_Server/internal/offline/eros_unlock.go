@@ -42,6 +42,9 @@ type erosRules struct {
 	// 不能靠 suit_ 前缀推导：suit_SFox_1 → character_SweetieFox 与前缀得到的
 	// character_SFox 不一致，导致 Sweetie Fox 蜜室人物永远不解锁。
 	suitCharacters map[string]string
+	// spotlightRooms 是精选蜜室 event_id+"\x00"+room_id → 解锁规则（来自
+	// eros_spotlight_rooms 表，由客户端 SETTINGS_DATASET 导出）。
+	spotlightRooms map[string]erosSpotlightRoomRule
 }
 
 // defaultErosLevel 按胶片类型给出蜜室人物目标等级。BattleSuitErosUnlock
@@ -73,6 +76,7 @@ func loadErosRules() (*erosRules, error) {
 		films:          make(map[string]erosFilmRule),
 		gifts:          make(map[string]map[string]erosGiftRule),
 		suitCharacters: make(map[string]string),
+		spotlightRooms: make(map[string]erosSpotlightRoomRule),
 	}
 
 	levelBySuitFilm := make(map[string]uint64)
@@ -160,6 +164,26 @@ func loadErosRules() (*erosRules, error) {
 			return nil, fmt.Errorf("duplicate Eros gift %q for %q", id, characterID)
 		}
 		out.gifts[characterID][id] = erosGiftRule{itemType: itemType, exp: exp}
+	}
+	roomRows, err := read("eros_spotlight_rooms")
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range roomRows {
+		eventID, roomID := row["event_id"], row["room_id"]
+		keyID, filmID := row["unlock_key_id"], row["eros_item_id"]
+		itemType, characterID := row["eros_type"], row["character_id"]
+		if eventID == "" || roomID == "" || keyID == "" || filmID == "" || itemType == "" || characterID == "" {
+			return nil, fmt.Errorf("invalid Eros Spotlight room row: %v", row)
+		}
+		key := eventID + "\x00" + roomID
+		if _, exists := out.spotlightRooms[key]; exists {
+			return nil, fmt.Errorf("duplicate Eros Spotlight room %q/%q", eventID, roomID)
+		}
+		out.spotlightRooms[key] = erosSpotlightRoomRule{
+			eventID: eventID, roomID: roomID, keyItemID: keyID,
+			filmID: filmID, itemType: itemType, characterID: characterID,
+		}
 	}
 	if len(out.films) == 0 || len(out.gifts) == 0 {
 		return nil, errors.New("Eros tables are empty")

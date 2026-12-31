@@ -2,6 +2,7 @@ package offline
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -668,6 +669,22 @@ func (s *Server) handleStageResult(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/stage/")
 	if r.Method == http.MethodPatch {
 		reqBody, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if strings.HasPrefix(id, "Tower") {
+			s.log.Info("tower stage result request", "stage", id, "req_bytes", len(reqBody), "req_hex", hex.EncodeToString(reqBody))
+			s.mu.Lock()
+			delta, status, err := s.commitTowerStageClearLocked(id, reqBody)
+			s.mu.Unlock()
+			if status == http.StatusOK && len(delta) > 0 {
+				s.log.Info("tower stage clear settled", "stage", id, "req_bytes", len(reqBody), "resp_bytes", len(delta))
+				writeProto(w, delta)
+				return
+			}
+			if status != 0 {
+				s.log.Warn("tower stage clear rejected", "stage", id, "status", status, "err", err)
+				http.Error(w, err.Error(), status)
+				return
+			}
+		}
 		if isDailyStageRequest(id, reqBody) {
 			s.handleDailyStage(w, r, reqBody, id, false)
 			return

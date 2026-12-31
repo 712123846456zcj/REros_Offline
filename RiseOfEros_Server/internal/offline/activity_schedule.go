@@ -6,10 +6,9 @@ import (
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
 )
 
-// applyPermanentActivityTimes 把活动任务（模块 9 的 #13 活动及其 #3 轨道）与
-// 签到活动（模块 15 的每个签到条目）的结束时间改为常驻时间窗，去掉客户端倒计时。
-// 只改已经存在的结束时间字段：#4（活动/签到）与#5（轨道结束），开始时间与
-// 其它业务字段保持原样。重复调用幂等。
+// applyPermanentActivityTimes 把活动/卡池/任务/精选蜜室外层结束时间统一改为
+// 常驻时间窗，去掉客户端卡片倒计时。只修改已存在的 varint 结束字段，开始时间、
+// 历史时间（如签到 LastSignedAt）和业务字段保持原样；重复调用幂等。
 func applyPermanentActivityTimes(login []byte) ([]byte, bool, error) {
 	if len(login) == 0 {
 		return login, false, nil
@@ -19,70 +18,331 @@ func applyPermanentActivityTimes(login []byte) ([]byte, bool, error) {
 		return login, false, err
 	}
 	changed := false
-	// 模块 9：活动任务（field13 重复事件，事件 #4=end，#3 重复轨道，#5=end）。
-	if idx, _, module, merr := loginModule(blocks, 9); merr != nil {
-		return login, false, merr
-	} else if idx >= 0 && len(module) > 0 {
-		entries, derr := pbwire.Decode(module)
-		if derr != nil {
-			return login, false, derr
+	applyModule := func(mod int, normalize func([]byte) ([]byte, bool, error)) error {
+		idx, _, module, merr := loginModule(blocks, mod)
+		if merr != nil {
+			return merr
 		}
-		modChanged := false
-		for i, e := range entries {
-			if e.Num != 13 || e.Wire != 2 {
-				continue
-			}
-			updated, ok, aerr := normalizeActivityEvent(e.Data)
-			if aerr != nil {
-				return login, false, aerr
-			}
-			if !ok {
-				continue
-			}
-			entries[i].Data = updated
-			modChanged = true
+		if idx < 0 || len(module) == 0 {
+			return nil
 		}
-		if modChanged {
-			if blocks, err = setLoginModule(blocks, idx, 9, encodeFields(entries)); err != nil {
-				return login, false, err
-			}
-			changed = true
+		updated, ok, nerr := normalize(module)
+		if nerr != nil {
+			return nerr
 		}
+		if !ok {
+			return nil
+		}
+		nextBlocks, serr := setLoginModule(blocks, idx, mod, updated)
+		if serr != nil {
+			return serr
+		}
+		blocks = nextBlocks
+		changed = true
+		return nil
 	}
-	// 模块 15：签到条目 {1:key, 2:sign-in}，签到 #4=end。
-	if idx, _, module, merr := loginModule(blocks, 15); merr != nil {
-		return login, false, merr
-	} else if idx >= 0 && len(module) > 0 {
-		entries, derr := pbwire.Decode(module)
-		if derr != nil {
-			return login, false, derr
-		}
-		modChanged := false
-		for i, e := range entries {
-			if e.Num != 1 || e.Wire != 2 {
-				continue
-			}
-			updated, ok, aerr := normalizeSignInEntry(e.Data)
-			if aerr != nil {
-				return login, false, aerr
-			}
-			if !ok {
-				continue
-			}
-			entries[i].Data = updated
-			modChanged = true
-		}
-		if modChanged {
-			if blocks, err = setLoginModule(blocks, idx, 15, encodeFields(entries)); err != nil {
-				return login, false, err
-			}
-			changed = true
-		}
+
+	// 模块 6/34：卡池/配件池事件 #2 Duration 与顶层 #2 ExpireAt。
+	if err := applyModule(6, normalizeDurationModule); err != nil {
+		return login, false, err
+	}
+	if err := applyModule(34, normalizeDurationModule); err != nil {
+		return login, false, err
+	}
+	// 模块 9：每日/周常 #11/#12 的 #4 EndAt，以及 #13 活动任务事件。
+	if err := applyModule(9, normalizeMissionsModule); err != nil {
+		return login, false, err
+	}
+	// 模块 15：签到条目的 #2.#4 EndTime（保留 #5 LastSignedAt）。
+	if err := applyModule(15, normalizeSignInModule); err != nil {
+		return login, false, err
+	}
+	// 模块 21：EventCampaign 的活动 EndTime 与章节 EndTime。
+	if err := applyModule(21, normalizeEventCampaignModule); err != nil {
+		return login, false, err
+	}
+	// 模块 30：BossFights 的 Duration/SendRewardTime/DisplayEndTime。
+	if err := applyModule(30, normalizeBossFightsModule); err != nil {
+		return login, false, err
+	}
+	// 模块 32：IapAccumulateEvents 事件 Duration 与顶层 ExpireAt。
+	if err := applyModule(32, normalizeDurationModule); err != nil {
+		return login, false, err
+	}
+	// 模块 41：Invitation 事件 #3 Duration 与顶层 ExpireAt。
+	if err := applyModule(41, normalizeInvitationModule); err != nil {
+		return login, false, err
+	}
+	// 模块 42：IapFirstPurchase 事件 #2 EndAt 与顶层 ExpireAt。
+	if err := applyModule(42, normalizeEventEndAtModule); err != nil {
+		return login, false, err
+	}
+	// 模块 44：Pass 事件 Duration 与任务页 NextResetAt。
+	if err := applyModule(44, normalizePassModule); err != nil {
+		return login, false, err
+	}
+	// 模块 52：IapFirstAccumulateEvents 事件 #2 ExpireAt 与顶层 ExpireAt。
+	if err := applyModule(52, normalizeEventEndAtModule); err != nil {
+		return login, false, err
+	}
+	// 模块 53：ErosSpotlight 事件 #4 Duration（房间 Begin 保持原值）。
+	if err := applyModule(53, normalizeSpotlightModule); err != nil {
+		return login, false, err
 	}
 	if !changed {
 		return login, false, nil
 	}
 	return rebuildBlk2(top, blocks), true, nil
+}
+
+func normalizePermanentVarints(msg []byte, nums ...int) ([]byte, bool, error) {
+	fields, err := pbwire.Decode(msg)
+	if err != nil {
+		return nil, false, err
+	}
+	changed := false
+	for i := range fields {
+		f := &fields[i]
+		if f.Wire != 0 {
+			continue
+		}
+		for _, num := range nums {
+			if f.Num == num && f.Var != permanentPoolEnd {
+				f.Var = permanentPoolEnd
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return msg, false, nil
+	}
+	return encodeFields(fields), true, nil
+}
+
+func normalizePermanentChild(msg []byte, num int, normalize func([]byte) ([]byte, bool, error)) ([]byte, bool, error) {
+	fields, err := pbwire.Decode(msg)
+	if err != nil {
+		return nil, false, err
+	}
+	changed := false
+	for i := range fields {
+		f := &fields[i]
+		if f.Num != num || f.Wire != 2 {
+			continue
+		}
+		updated, ok, err := normalize(f.Data)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			continue
+		}
+		f.Data = updated
+		changed = true
+	}
+	if !changed {
+		return msg, false, nil
+	}
+	return encodeFields(fields), true, nil
+}
+
+func normalizePermanentMapEntries(msg []byte, entryNum int, normalize func([]byte) ([]byte, bool, error)) ([]byte, bool, error) {
+	fields, err := pbwire.Decode(msg)
+	if err != nil {
+		return nil, false, err
+	}
+	changed := false
+	for i := range fields {
+		f := &fields[i]
+		if f.Num != entryNum || f.Wire != 2 {
+			continue
+		}
+		value := gachaBytes(f.Data, 2)
+		if len(value) == 0 {
+			continue
+		}
+		updated, ok, err := normalize(value)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			continue
+		}
+		f.Data = replaceOrAppendBytes(f.Data, 2, updated)
+		changed = true
+	}
+	if !changed {
+		return msg, false, nil
+	}
+	return encodeFields(fields), true, nil
+}
+
+func normalizePermanentDuration(duration []byte) ([]byte, bool, error) {
+	return normalizePermanentVarints(duration, 2)
+}
+
+func normalizeDurationEvent(event []byte) ([]byte, bool, error) {
+	return normalizePermanentChild(event, 2, normalizePermanentDuration)
+}
+
+func normalizeDurationModule(module []byte) ([]byte, bool, error) {
+	out, changed, err := normalizePermanentMapEntries(module, 1, normalizeDurationEvent)
+	if err != nil {
+		return nil, false, err
+	}
+	out, topChanged, err := normalizePermanentVarints(out, 2)
+	return out, changed || topChanged, err
+}
+
+func normalizeMissionsModule(module []byte) ([]byte, bool, error) {
+	entries, err := pbwire.Decode(module)
+	if err != nil {
+		return nil, false, err
+	}
+	changed := false
+	for i := range entries {
+		e := &entries[i]
+		if e.Wire != 2 {
+			continue
+		}
+		switch e.Num {
+		case 11, 12:
+			updated, ok, err := normalizePermanentVarints(e.Data, 4)
+			if err != nil {
+				return nil, false, fmt.Errorf("mission group %d: %w", e.Num, err)
+			}
+			if ok {
+				e.Data = updated
+				changed = true
+			}
+		case 13:
+			updated, ok, err := normalizeActivityEvent(e.Data)
+			if err != nil {
+				return nil, false, err
+			}
+			if ok {
+				e.Data = updated
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return module, false, nil
+	}
+	return encodeFields(entries), true, nil
+}
+
+func normalizeSignInModule(module []byte) ([]byte, bool, error) {
+	entries, err := pbwire.Decode(module)
+	if err != nil {
+		return nil, false, err
+	}
+	changed := false
+	for i := range entries {
+		e := &entries[i]
+		if e.Num != 1 || e.Wire != 2 {
+			continue
+		}
+		updated, ok, err := normalizeSignInEntry(e.Data)
+		if err != nil {
+			return nil, false, err
+		}
+		if ok {
+			e.Data = updated
+			changed = true
+		}
+	}
+	if !changed {
+		return module, false, nil
+	}
+	return encodeFields(entries), true, nil
+}
+
+func normalizeEventCampaignEvent(event []byte) ([]byte, bool, error) {
+	out, changed, err := normalizePermanentVarints(event, 2)
+	if err != nil {
+		return nil, false, err
+	}
+	out, chapterChanged, err := normalizePermanentChild(out, 3, func(chapter []byte) ([]byte, bool, error) {
+		return normalizePermanentVarints(chapter, 7)
+	})
+	return out, changed || chapterChanged, err
+}
+
+func normalizeEventCampaignModule(module []byte) ([]byte, bool, error) {
+	out, changed, err := normalizePermanentMapEntries(module, 1, normalizeEventCampaignEvent)
+	if err != nil {
+		return nil, false, err
+	}
+	out, topChanged, err := normalizePermanentVarints(out, 2)
+	return out, changed || topChanged, err
+}
+
+func normalizeBossFightEvent(event []byte) ([]byte, bool, error) {
+	out, changed, err := normalizeDurationEvent(event)
+	if err != nil {
+		return nil, false, err
+	}
+	out, timeChanged, err := normalizePermanentVarints(out, 18, 20)
+	return out, changed || timeChanged, err
+}
+
+func normalizeBossFightsModule(module []byte) ([]byte, bool, error) {
+	out, changed, err := normalizePermanentMapEntries(module, 1, normalizeBossFightEvent)
+	if err != nil {
+		return nil, false, err
+	}
+	out, topChanged, err := normalizePermanentVarints(out, 2)
+	return out, changed || topChanged, err
+}
+
+func normalizeInvitationEvent(event []byte) ([]byte, bool, error) {
+	return normalizePermanentChild(event, 3, normalizePermanentDuration)
+}
+
+func normalizeInvitationModule(module []byte) ([]byte, bool, error) {
+	out, changed, err := normalizePermanentMapEntries(module, 1, normalizeInvitationEvent)
+	if err != nil {
+		return nil, false, err
+	}
+	out, topChanged, err := normalizePermanentVarints(out, 2)
+	return out, changed || topChanged, err
+}
+
+func normalizeEventEndAtModule(module []byte) ([]byte, bool, error) {
+	out, changed, err := normalizePermanentMapEntries(module, 1, func(event []byte) ([]byte, bool, error) {
+		return normalizePermanentVarints(event, 2)
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	out, topChanged, err := normalizePermanentVarints(out, 2)
+	return out, changed || topChanged, err
+}
+
+func normalizePassEvent(event []byte) ([]byte, bool, error) {
+	out, changed, err := normalizeDurationEvent(event)
+	if err != nil {
+		return nil, false, err
+	}
+	out, pageChanged, err := normalizePermanentChild(out, 10, func(group []byte) ([]byte, bool, error) {
+		return normalizePermanentMapEntries(group, 2, func(page []byte) ([]byte, bool, error) {
+			return normalizePermanentVarints(page, 3)
+		})
+	})
+	return out, changed || pageChanged, err
+}
+
+func normalizePassModule(module []byte) ([]byte, bool, error) {
+	return normalizePermanentMapEntries(module, 1, normalizePassEvent)
+}
+
+func normalizeSpotlightEvent(event []byte) ([]byte, bool, error) {
+	return normalizePermanentChild(event, 4, normalizePermanentDuration)
+}
+
+func normalizeSpotlightModule(module []byte) ([]byte, bool, error) {
+	return normalizePermanentMapEntries(module, 1, normalizeSpotlightEvent)
 }
 
 func normalizeActivityEvent(event []byte) ([]byte, bool, error) {

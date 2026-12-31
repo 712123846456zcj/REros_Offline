@@ -23,9 +23,10 @@ const (
 type missionRewardSelection struct {
 	ids        map[uint64]int // zero = unscoped; 12 = explicit weekly
 	batchGroup int            // daily or weekly tasks and activity chests; zero for single claims
-	eventKey   string         // activity key for #2 event-mission selectors
+	eventKey   string         // activity key for #2/#4 event-mission selectors
 	eventTrack string         // track key inside the activity
 	eventID    uint64         // single explicit claim in the selected event track
+	eventPage  bool           // #4: claim every eligible task in the selected event track
 }
 
 func parseMissionRewardSelection(body []byte) (missionRewardSelection, error) {
@@ -50,14 +51,20 @@ func parseMissionRewardSelection(body []byte) (missionRewardSelection, error) {
 		if err != nil {
 			return missionRewardSelection{}, err
 		}
-		if key == guidedEventKey {
-			if track != guidedEventTrack {
-				return missionRewardSelection{}, errors.New("unsupported event mission selector")
-			}
-		} else if !strings.HasPrefix(key, "tutorial_") {
-			return missionRewardSelection{}, errors.New("unsupported event mission selector")
+		if err := validateEventMissionSelector(key, track); err != nil {
+			return missionRewardSelection{}, err
 		}
 		return missionRewardSelection{eventKey: key, eventTrack: track, eventID: id}, nil
+	}
+	if len(fields) == 1 && fields[0].Num == 4 && fields[0].Wire == 2 {
+		key, track, err := parseEventMissionPageSelector(fields[0].Data)
+		if err != nil {
+			return missionRewardSelection{}, err
+		}
+		if err := validateEventMissionSelector(key, track); err != nil {
+			return missionRewardSelection{}, err
+		}
+		return missionRewardSelection{eventKey: key, eventTrack: track, eventPage: true}, nil
 	}
 	ids := make(map[uint64]int, len(fields))
 	for _, f := range fields {
@@ -117,6 +124,44 @@ func parseEventMissionSelector(body []byte) (string, string, uint64, error) {
 		return "", "", 0, invalid
 	}
 	return event, track, id, nil
+}
+
+// parseEventMissionPageSelector parses the #4 EventMissionPage selector emitted
+// by RestContext.ReceiveEventMissionsReward: {#1 event key, #2 track/page key}.
+func parseEventMissionPageSelector(body []byte) (string, string, error) {
+	invalid := errors.New("unsupported event mission page selector")
+	fields, err := pbwire.Decode(body)
+	if err != nil || len(fields) != 2 {
+		return "", "", invalid
+	}
+	var event, track string
+	for _, field := range fields {
+		switch {
+		case field.Num == 1 && field.Wire == 2 && len(field.Data) > 0 && event == "":
+			event = string(field.Data)
+		case field.Num == 2 && field.Wire == 2 && len(field.Data) > 0 && track == "":
+			track = string(field.Data)
+		default:
+			return "", "", invalid
+		}
+	}
+	if event == "" || track == "" {
+		return "", "", invalid
+	}
+	return event, track, nil
+}
+
+func validateEventMissionSelector(event, track string) error {
+	if event == guidedEventKey {
+		if track != guidedEventTrack {
+			return errors.New("unsupported event mission selector")
+		}
+		return nil
+	}
+	if !strings.HasPrefix(event, "tutorial_") {
+		return errors.New("unsupported event mission selector")
+	}
+	return nil
 }
 
 func missionValue(fields []pbwire.Field, num int) uint64 {
@@ -436,6 +481,99 @@ func claimEventMission(module []byte, eventKey, trackKey string, id uint64) ([]b
 	return encodeFields(groups), rewards, nil
 }
 
+// claimEventMissionsAll settles every eligible, unclaimed task on one event
+// track, mirroring the single-task rules for rewards, points and idempotency.
+func claimEventMissionsAll(module []byte, eventKey, trackKey string) ([]byte, []stageRewardItem, error) {
+	groups, err := pbwire.Decode(module)
+	if err != nil {
+		return nil, nil, err
+	}
+	g, event, err := findMissionChild(groups, 13, pbwire.Field{Wire: 2, Data: []byte(eventKey)})
+	if err != nil {
+		return nil, nil, err
+	}
+	t, track, err := findMissionChild(event, 3, pbwire.Field{Wire: 2, Data: []byte(trackKey)})
+	if err != nil {
+		return nil, nil, err
+	}
+	allowStamina := eventKey != guidedEventKey
+	seen := map[uint64]bool{}
+	var rewards []stageRewardItem
+	var totalPoints uint64
+	for i := range track {
+		entry := &track[i]
+		if entry.Num != 3 || entry.Wire != 2 {
+			continue
+		}
+		mission, err := pbwire.Decode(entry.Data)
+		if err != nil {
+			return nil, nil, err
+		}
+		id := missionValue(mission, 1)
+		if id == 0 {
+			return nil, nil, errors.New("invalid event mission id")
+		}
+		if seen[id] {
+			return nil, nil, fmt.Errorf("ambiguous event mission %d", id)
+		}
+		seen[id] = true
+		eligible, err := missionEligible(mission, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !eligible {
+			continue
+		}
+		items, err := missionItemsMode(mission, id, allowStamina)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(items) == 0 {
+			return nil, nil, fmt.Errorf("missing rewards for event mission %d", id)
+		}
+		points := missionValue(mission, 13)
+		if points > 0 {
+			if eventKey == guidedEventKey {
+				return nil, nil, fmt.Errorf("unsupported event mission points for mission %d", id)
+			}
+			if points > math.MaxInt32 {
+				return nil, nil, fmt.Errorf("invalid event mission points for mission %d", id)
+			}
+			if totalPoints > math.MaxInt32-points {
+				return nil, nil, errors.New("invalid event mission point total")
+			}
+			totalPoints += points
+		}
+		rewards = append(rewards, items...)
+		entry.Data, _ = setVarintField(entry.Data, 11, 1)
+	}
+	if len(rewards) == 0 {
+		return module, nil, nil
+	}
+	if totalPoints > 0 {
+		pointIdx := -1
+		for i, f := range event {
+			if f.Num == 5 && f.Wire == 2 {
+				if pointIdx >= 0 {
+					return nil, nil, fmt.Errorf("ambiguous event mission point state for %s", eventKey)
+				}
+				pointIdx = i
+			}
+		}
+		if pointIdx < 0 {
+			return nil, nil, fmt.Errorf("unsupported event mission points for %s", eventKey)
+		}
+		updated, _, perr := settleMissionPoints(event[pointIdx].Data, totalPoints, false)
+		if perr != nil {
+			return nil, nil, perr
+		}
+		event[pointIdx].Data = updated
+	}
+	event[t].Data = encodeFields(track)
+	groups[g].Data = encodeFields(event)
+	return encodeFields(groups), rewards, nil
+}
+
 func (s *Server) commitMissionRewardLocked(selection missionRewardSelection) ([]byte, int, error) {
 	login := s.loginBody
 	originalLogin := login
@@ -449,7 +587,9 @@ func (s *Server) commitMissionRewardLocked(selection missionRewardSelection) ([]
 	}
 	var updatedModule []byte
 	var rewards []stageRewardItem
-	if selection.eventID != 0 {
+	if selection.eventPage {
+		updatedModule, rewards, err = claimEventMissionsAll(module, selection.eventKey, selection.eventTrack)
+	} else if selection.eventID != 0 {
 		updatedModule, rewards, err = claimEventMission(module, selection.eventKey, selection.eventTrack, selection.eventID)
 	} else {
 		updatedModule, rewards, err = claimRecurringMissions(module, selection)
@@ -546,6 +686,6 @@ func (s *Server) handleMissionReward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	s.log.Info("mission reward processed", "batch_group", selection.batchGroup, "missions", len(selection.ids), "event_key", selection.eventKey, "event_track", selection.eventTrack, "event_mission", selection.eventID, "resp_bytes", len(delta))
+	s.log.Info("mission reward processed", "batch_group", selection.batchGroup, "missions", len(selection.ids), "event_key", selection.eventKey, "event_track", selection.eventTrack, "event_mission", selection.eventID, "event_all", selection.eventPage, "resp_bytes", len(delta))
 	writeProto(w, delta)
 }

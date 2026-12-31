@@ -501,6 +501,182 @@ func TestMissionRewardRejectsBrokenActivityDefinitions(t *testing.T) {
 
 // Use a synthetic save so the captured request can be tested without distributing
 // the private login snapshots. Other event/track entries intentionally reuse the ID.
+func TestMissionRewardEventPageAll(t *testing.T) {
+	s := gachaFixture(t)
+	top, blocks, err := splitBlk2(s.loginBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, _, mod, err := loginModule(blocks, missionModule)
+	if err != nil || idx < 0 {
+		t.Fatalf("mission module: %v", err)
+	}
+	groups := mustFields(mod)
+	seeded := 0
+	var pointsBefore uint64
+	for i := range groups {
+		if groups[i].Num != 13 || groups[i].Wire != 2 {
+			continue
+		}
+		event := mustFields(groups[i].Data)
+		if string(gachaBytes(groups[i].Data, 1)) != "tutorial_251223" {
+			continue
+		}
+		if pointState := gachaBytes(groups[i].Data, 5); len(pointState) > 0 {
+			pointsBefore = missionValue(mustFields(pointState), 1)
+		}
+		for j := range event {
+			if event[j].Num != 3 || event[j].Wire != 2 {
+				continue
+			}
+			track := mustFields(event[j].Data)
+			if string(gachaBytes(event[j].Data, 1)) != "tutorial/day1" {
+				continue
+			}
+			for k := range track {
+				if track[k].Num != 3 || track[k].Wire != 2 {
+					continue
+				}
+				m := mustFields(track[k].Data)
+				id := missionValue(m, 1)
+				if id < 5731 || id > 5733 {
+					continue
+				}
+				track[k].Data, _ = setVarintField(track[k].Data, 4, 2)
+				track[k].Data, _ = setVarintField(track[k].Data, 11, 0)
+				track[k].Data, _ = setVarintField(track[k].Data, 15, 1)
+				seeded++
+			}
+			event[j].Data = encodeFields(track)
+		}
+		groups[i].Data = encodeFields(event)
+	}
+	if seeded != 3 {
+		t.Fatalf("seeded %d missions, want 3", seeded)
+	}
+	blocks, err = setLoginModule(blocks, idx, missionModule, encodeFields(groups))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.loginBody = rebuildBlk2(top, blocks)
+	body := pbwire.AppendBytes(nil, 1, []byte("tutorial_251223"))
+	body = pbwire.AppendBytes(body, 2, []byte("tutorial/day1"))
+	req := pbwire.AppendBytes(nil, 4, body)
+	oldSave := bytes.Clone(s.loginBody)
+
+	trackState := func(login []byte) (map[uint64]uint64, uint64) {
+		t.Helper()
+		gs := mustFields(gachaBytes(loginModuleBlock(login, missionModule), missionModule))
+		_, event, err := findMissionChild(gs, 13, pbwire.Field{Wire: 2, Data: []byte("tutorial_251223")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, track, err := findMissionChild(event, 3, pbwire.Field{Wire: 2, Data: []byte("tutorial/day1")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		status := map[uint64]uint64{}
+		for _, f := range track {
+			if f.Num == 3 && f.Wire == 2 {
+				m := mustFields(f.Data)
+				status[missionValue(m, 1)] = missionValue(m, 11)
+			}
+		}
+		return status, missionValue(mustFields(gachaBytes(eventRawForTest(t, gs, "tutorial_251223"), 5)), 1)
+	}
+	_, _ = trackState(s.loginBody)
+
+	for _, tc := range []struct {
+		name string
+		req  []byte
+		want int
+	}{
+		{"missing track", pbwire.AppendBytes(nil, 4, pbwire.AppendBytes(nil, 1, []byte("tutorial_251223"))), http.StatusBadRequest},
+		{"unknown event", pbwire.AppendBytes(nil, 4, pbwire.AppendBytes(pbwire.AppendBytes(nil, 1, []byte("OtherEvent")), 2, []byte("OtherTrack"))), http.StatusBadRequest},
+		{"unknown tutorial track", pbwire.AppendBytes(nil, 4, pbwire.AppendBytes(pbwire.AppendBytes(nil, 1, []byte("tutorial_251223")), 2, []byte("tutorial/day99"))), http.StatusUnprocessableEntity},
+		{"mixed with explicit id", append(bytes.Clone(req), missionTestRequest(5731)...), http.StatusBadRequest},
+		{"duplicate event field", pbwire.AppendBytes(nil, 4, pbwire.AppendBytes(pbwire.AppendBytes(pbwire.AppendBytes(nil, 1, []byte("tutorial_251223")), 1, []byte("tutorial_251223")), 2, []byte("tutorial/day1"))), http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := missionTestClaim(s, tc.req)
+			if w.Code != tc.want || !bytes.Equal(oldSave, s.loginBody) {
+				t.Fatalf("HTTP %d, want %d; state must not change: %s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+
+	beforeInvItems, err := Inventory(oldSave)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeInv := map[string]uint64{}
+	for _, it := range beforeInvItems {
+		beforeInv[it.ID] += it.Count
+	}
+	w := missionTestClaim(s, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("event page claim: HTTP %d %s", w.Code, w.Body.String())
+	}
+	gotItems := missionTestItems(t, w.Body.Bytes())
+	if len(gotItems) == 0 {
+		t.Fatal("event page claim returned no rewards")
+	}
+	rewardTotals := map[string]uint64{}
+	for _, it := range gotItems {
+		if it.Kind != "MissionPoint" {
+			rewardTotals[it.ID] += it.Count
+		}
+	}
+	afterInvItems, err := Inventory(s.loginBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterInv := map[string]uint64{}
+	for _, it := range afterInvItems {
+		afterInv[it.ID] += it.Count
+	}
+	for id, n := range rewardTotals {
+		if afterInv[id] != beforeInv[id]+n {
+			t.Fatalf("inventory %s = %d, want %d (reward %d)", id, afterInv[id], beforeInv[id]+n, n)
+		}
+	}
+	status, pointsAfter := trackState(s.loginBody)
+	for _, id := range []uint64{5731, 5732, 5733} {
+		if status[id] != 1 {
+			t.Fatalf("mission %d status = %d, want claimed", id, status[id])
+		}
+	}
+	if pointsAfter != pointsBefore+30 {
+		t.Fatalf("event points = %d, want %d", pointsAfter, pointsBefore+30)
+	}
+	persisted, err := os.ReadFile(filepath.Join(s.stateDir, "login.proto"))
+	if err != nil || !bytes.Equal(persisted, s.loginBody) {
+		t.Fatalf("committed event page claim missing on disk: %v", err)
+	}
+	claimedSave := bytes.Clone(s.loginBody)
+	w = missionTestClaim(s, req)
+	if w.Code != http.StatusOK || len(missionTestItems(t, w.Body.Bytes())) != 0 || !bytes.Equal(claimedSave, s.loginBody) {
+		t.Fatal("repeated event page claim granted rewards or changed the save")
+	}
+	reloaded := &Server{loginBody: persisted, stateDir: s.stateDir, log: s.log}
+	w = missionTestClaim(reloaded, req)
+	if w.Code != http.StatusOK || len(missionTestItems(t, w.Body.Bytes())) != 0 || !bytes.Equal(persisted, reloaded.loginBody) {
+		t.Fatal("reloaded event page claim granted rewards twice")
+	}
+}
+
+// eventRawForTest returns the decoded field #13 event body whose #1 key matches.
+func eventRawForTest(t *testing.T, groups []pbwire.Field, key string) []byte {
+	t.Helper()
+	for _, g := range groups {
+		if g.Num == 13 && g.Wire == 2 && string(gachaBytes(g.Data, 1)) == key {
+			return g.Data
+		}
+	}
+	t.Fatalf("event %s missing", key)
+	return nil
+}
+
 func TestMissionRewardCapturedGuidedSelector(t *testing.T) {
 	const event = "GuidedEvent_240702"
 	const track = "GuidedEvent_240702/Mission"
