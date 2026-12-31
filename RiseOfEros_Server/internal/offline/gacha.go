@@ -826,6 +826,20 @@ func (s *Server) handleGachaPlay(w http.ResponseWriter, r *http.Request) {
 	unitName := protoStringField(reqBody, 2)
 
 	s.mu.Lock()
+	if s.isAccessoryPoolLocked(poolID) {
+		delta, status, err := s.commitAccessoryDrawLocked(poolID, mathrand.Float64)
+		s.mu.Unlock()
+		if err != nil {
+			s.log.Warn("gacha accessory draw rejected", "pool", poolID, "status", status, "err", err)
+		}
+		if status != http.StatusOK {
+			http.Error(w, err.Error(), status)
+			return
+		}
+		s.log.Info("gacha accessory draw", "pool", poolID, "resp_bytes", len(delta))
+		writeProto(w, delta)
+		return
+	}
 	if !s.cleared102 {
 		// 教学引导抽卡：仍回放抓包（真实事务只从 1-2 通关之后开始）。
 		if s.usesFreshStart() && s.gachaCount >= 2 {

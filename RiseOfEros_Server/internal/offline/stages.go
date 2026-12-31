@@ -187,9 +187,12 @@ func isInstanceKind(kind string) bool {
 
 // grantStageItemsLocked 按类型入账一批评奖：
 // 非实例类走 GiveItem 进背包（模块 3）；实例类用抽卡模板 / 装备静态表造新实例写入模块 5/7/8。
-// 返回新的 login 与被改动的模块号集合（3 表示背包）。
-func (s *Server) grantStageItemsLocked(login []byte, items []stageRewardItem, now uint64) ([]byte, map[int]bool, error) {
+// 返回新的 login、被改动的模块号集合（3 表示背包）以及奖励展示记录（records）：
+// 非实例类为关卡结算记录（stageRewardRecord），实例类为抽卡记录（gachaRewardRecord，
+// 带 popup 实例状态），客户端奖励弹窗只有拿到实例记录才能渲染神器/战装/装备。
+func (s *Server) grantStageItemsLocked(login []byte, items []stageRewardItem, now uint64) ([]byte, map[int]bool, [][]byte, error) {
 	touched := map[int]bool{}
+	var records [][]byte
 	var nonInstance []stageRewardItem
 	suitItems, artItems, equipItems := map[string]uint64{}, map[string]uint64{}, map[string]uint64{}
 	var suitOrder, artOrder, equipOrder []string
@@ -220,20 +223,21 @@ func (s *Server) grantStageItemsLocked(login []byte, items []stageRewardItem, no
 	var err error
 	for _, it := range nonInstance {
 		if login, _, err = GiveItem(login, it.ID, it.Kind, int64(it.Count)); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		touched[3] = true
+		records = append(records, stageRewardRecord(it))
 	}
 
 	top, blocks, err := splitBlk2(login)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	if len(suitOrder) > 0 {
 		idx, _, suitModule, _ := loginModule(blocks, 5)
 		if idx < 0 {
-			return nil, nil, errors.New("battle suit module missing")
+			return nil, nil, nil, errors.New("battle suit module missing")
 		}
 		module := append([]byte(nil), suitModule...)
 		for _, id := range suitOrder {
@@ -242,16 +246,17 @@ func (s *Server) grantStageItemsLocked(login []byte, items []stageRewardItem, no
 				if rarity < 0 {
 					rarity = 0
 				}
-				owned, _, ierr := makeGachaInstance(s.gachaPlay2Body, gachaReward{id: id, kind: "BattleSuit"}, id, strconv.Itoa(rarity), now)
+				owned, popup, ierr := makeGachaInstance(s.gachaPlay2Body, gachaReward{id: id, kind: "BattleSuit"}, id, strconv.Itoa(rarity), now)
 				if ierr != nil {
-					return nil, nil, ierr
+					return nil, nil, nil, ierr
 				}
 				module = pbwire.AppendBytes(module, 1, gachaEntry(id, owned))
+				records = append(records, gachaRewardRecord(id, "BattleSuit", popup))
 			}
 		}
 		blocks, err = setLoginModule(blocks, idx, 5, module)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		touched[5] = true
 	}
@@ -269,27 +274,28 @@ func (s *Server) grantStageItemsLocked(login []byte, items []stageRewardItem, no
 			for n := uint64(0); n < artItems[id]; n++ {
 				uid, uerr := newArtifactUID(uids)
 				if uerr != nil {
-					return nil, nil, uerr
+					return nil, nil, nil, uerr
 				}
 				rarity := s.rewardLevel(id, "Artifact")
 				if rarity < 0 {
 					rarity = 0
 				}
-				owned, _, ierr := makeGachaInstance(s.gachaPlayBody, gachaReward{id: id, kind: "Artifact"}, uid, strconv.Itoa(rarity), now)
+				owned, popup, ierr := makeGachaInstance(s.gachaPlayBody, gachaReward{id: id, kind: "Artifact"}, uid, strconv.Itoa(rarity), now)
 				if ierr != nil {
-					return nil, nil, ierr
+					return nil, nil, nil, ierr
 				}
 				artModule = pbwire.AppendBytes(artModule, 1, gachaEntry(uid, owned))
 				uids[uid] = true
+				records = append(records, gachaRewardRecord(id, "Artifact", popup))
 			}
 		}
 		idx, _, _, _ := loginModule(blocks, 7)
 		if idx < 0 {
-			return nil, nil, errors.New("artifact module missing")
+			return nil, nil, nil, errors.New("artifact module missing")
 		}
 		blocks, err = setLoginModule(blocks, idx, 7, artModule)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		touched[7] = true
 	}
@@ -297,7 +303,7 @@ func (s *Server) grantStageItemsLocked(login []byte, items []stageRewardItem, no
 	if len(equipOrder) > 0 {
 		idx, _, rawEquip, _ := loginModule(blocks, 8)
 		if idx < 0 {
-			return nil, nil, errors.New("equipment module missing")
+			return nil, nil, nil, errors.New("equipment module missing")
 		}
 		equipModule := append([]byte(nil), rawEquip...)
 		uids := map[string]bool{}
@@ -308,35 +314,34 @@ func (s *Server) grantStageItemsLocked(login []byte, items []stageRewardItem, no
 		}
 		for _, id := range equipOrder {
 			if s.equipment[id] == nil {
-				return nil, nil, fmt.Errorf("equipment row %s missing", id)
+				return nil, nil, nil, fmt.Errorf("equipment row %s missing", id)
 			}
 			for n := uint64(0); n < equipItems[id]; n++ {
 				uid, uerr := newEquipmentUID(uids)
 				if uerr != nil {
-					return nil, nil, uerr
+					return nil, nil, nil, uerr
 				}
 				state, serr := s.newEquipmentState(id, uid, now)
 				if serr != nil {
-					return nil, nil, serr
+					return nil, nil, nil, serr
 				}
 				equipModule = pbwire.AppendBytes(equipModule, 1, gachaEntry(uid, state))
 				uids[uid] = true
+				popup := pbwire.AppendUvarint(append([]byte(nil), state...), 6, 1)
+				records = append(records, gachaRewardRecord(id, "Equipment", popup))
 			}
 		}
 		blocks, err = setLoginModule(blocks, idx, 8, equipModule)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		touched[8] = true
 	}
 
 	if len(touched) == 0 {
-		return login, touched, nil
+		return login, touched, records, nil
 	}
-	if touched[3] || touched[5] || touched[7] || touched[8] {
-		// blocks 已含改动；重新拼回 login。
-	}
-	return rebuildBlk2(top, blocks), touched, nil
+	return rebuildBlk2(top, blocks), touched, records, nil
 }
 
 // stageClearedInCampaign 判断 campaign 模块里某个关卡是否已通关（#2=1 或已有星）。
@@ -405,7 +410,7 @@ func (s *Server) commitStageClearLocked(stageID string, reqID string, rng func()
 	}
 	dropItems := rollStageDrops(rw, rng)
 
-	login, instMods, err := s.grantStageItemsLocked(s.loginBody, append(append([]stageRewardItem{}, firstItems...), dropItems...), uint64(time.Now().Unix()))
+	login, instMods, _, err := s.grantStageItemsLocked(s.loginBody, append(append([]stageRewardItem{}, firstItems...), dropItems...), uint64(time.Now().Unix()))
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
@@ -532,9 +537,19 @@ func rollStageDrops(rw *stageReward, rng func() float64) []stageRewardItem {
 
 // stageRewardGroup 生成一个 #1 组：{ #4: { #1: rec×N, #2?: label } }。
 func stageRewardGroup(items []stageRewardItem, label string) []byte {
-	grp := []byte(nil)
+	records := make([][]byte, 0, len(items))
 	for _, it := range items {
-		grp = pbwire.AppendBytes(grp, 1, stageRewardRecord(it))
+		records = append(records, stageRewardRecord(it))
+	}
+	return rewardRecordGroup(records, label)
+}
+
+// rewardRecordGroup 把已编码的奖励记录（非实例=stageRewardRecord，实例=gachaRewardRecord）
+// 打包成 PlayerUniversalResponse#1 的奖励组：{4: {1: repeated record, 2: label}}。
+func rewardRecordGroup(records [][]byte, label string) []byte {
+	grp := []byte(nil)
+	for _, rec := range records {
+		grp = pbwire.AppendBytes(grp, 1, rec)
 	}
 	if label != "" {
 		grp = pbwire.AppendBytes(grp, 2, []byte(label))
@@ -562,7 +577,7 @@ func (s *Server) commitStageSkipLocked(stageID string, times int, rng func() flo
 	for i := 0; i < times; i++ {
 		drops = append(drops, rollStageDrops(rw, rng)...)
 	}
-	login, instMods, err := s.grantStageItemsLocked(s.loginBody, drops, uint64(time.Now().Unix()))
+	login, instMods, _, err := s.grantStageItemsLocked(s.loginBody, drops, uint64(time.Now().Unix()))
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}

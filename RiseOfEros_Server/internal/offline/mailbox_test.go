@@ -93,7 +93,33 @@ func TestMailboxRedeemClaimsAttachments(t *testing.T) {
 	}
 }
 
-func TestMailboxRedeemSkipsInstanceRecords(t *testing.T) {
+func TestNormalizeMailAttachmentKinds(t *testing.T) {
+	s := gachaFixture(t)
+	var m Mail
+	var err error
+	// 历史 GM 把 items.csv 的 type 列（Offense）当附件类型，客户端图标显示 ???。
+	s.loginBody, m, err = AddMail(s.loginBody, "旧邮件", "正文",
+		[]MailItem{{ID: "suit_Kart_14", Type: "Offense", Count: 1}}, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(mailEntryRaw(t, s.loginBody, m.ID), []byte("BattleSuit")) {
+		t.Fatal("fixture mail unexpectedly already normalized")
+	}
+	normalized, changed, err := normalizeMailAttachmentKinds(s.loginBody)
+	if err != nil || !changed {
+		t.Fatalf("normalize changed=%v err=%v", changed, err)
+	}
+	raw := mailEntryRaw(t, normalized, m.ID)
+	if !bytes.Contains(raw, []byte("BattleSuit")) || bytes.Contains(raw, []byte("Offense")) {
+		t.Fatalf("mail attachment kind not normalized: %x", raw)
+	}
+	if _, changed, err := normalizeMailAttachmentKinds(normalized); err != nil || changed {
+		t.Fatalf("second normalize changed=%v err=%v", changed, err)
+	}
+}
+
+func TestMailboxRedeemIncludesInstanceRecords(t *testing.T) {
 	s := gachaFixture(t)
 	if len(s.equipment) == 0 {
 		t.Skip("equipment table not loaded")
@@ -116,8 +142,40 @@ func TestMailboxRedeemSkipsInstanceRecords(t *testing.T) {
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("redeem status=%d err=%v", status, err)
 	}
-	if recs := gainItemRecords(t, delta); len(recs) != 0 {
-		t.Fatalf("instance-kind attachment emitted %d gain records, want 0", len(recs))
+	recs := gainItemRecords(t, delta)
+	if len(recs) != 1 {
+		t.Fatalf("instance-kind attachment emitted %d gain records, want 1", len(recs))
+	}
+	if rec := recs[0]; !bytes.Contains(rec, []byte("eqpt_T1_Def_shoes_Green")) || !bytes.Contains(rec, []byte("Equipment")) {
+		t.Fatalf("equipment reward record missing item identity: %x", rec)
+	}
+	// 抽卡形态记录：#2 popup 状态需带 #6=1（新获得标记），客户端用它渲染实例奖励卡。
+	var popup []byte
+	for _, f := range mustFields(recs[0]) {
+		if f.Num == 2 && f.Wire == 2 {
+			popup = f.Data
+		}
+	}
+	if popup == nil {
+		t.Fatal("equipment reward record missing popup field")
+	}
+	var state []byte
+	for _, f := range mustFields(popup) {
+		if f.Num == 2 && f.Wire == 2 {
+			state = f.Data
+		}
+	}
+	if len(state) == 0 {
+		t.Fatal("equipment reward record missing popup state")
+	}
+	isNew := false
+	for _, f := range mustFields(state) {
+		if f.Num == 6 && f.Wire == 0 && f.Var == 1 {
+			isNew = true
+		}
+	}
+	if !isNew {
+		t.Fatal("equipment popup state missing #6=1 new flag")
 	}
 	_, blocks, err = splitBlk2(s.loginBody)
 	if err != nil {

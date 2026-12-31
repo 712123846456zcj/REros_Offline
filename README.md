@@ -1,6 +1,6 @@
 # Rise of Eros 社区离线版
 
-[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Русский](README.ru.md)
 
 Rise of Eros（慾神幻想）的免费开源社区离线项目。用原版客户端连接自己电脑上的服务端，不接入官方在线服务或真实支付。
 
@@ -17,11 +17,11 @@ Rise of Eros（慾神幻想）的免费开源社区离线项目。用原版客�
 - [GitHub Releases v0.1.0](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.0)：轻量发行包，不含原版客户端，适合已自行准备客户端文件的玩家。
 - [百度网盘（提取码 udv2）](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2)：`RiseOfEros_Offline_0.1.0_windows-x64_full.zip` 为完整整合包（已含原版客户端）；同目录的 `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip` 是**断网离线补丁**，必须覆盖安装到整合包根目录才能彻底离线游玩。
 
-离线补丁安装：先关闭游戏和登录器，把补丁压缩包里的所有文件夹/文件解压到整合包根目录并覆盖同名文件。首次点击「进入游戏」时，登录器会自动把约 4.3 GB 的 `offline_cache` 复制到 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros`，复制完成后再启动客户端；之后断网也能进入游戏。请保留整合包根目录下的 `offline_cache`，清理缓存后还会再次用到。
+离线补丁安装：先关闭游戏和启动器，把补丁压缩包里的所有文件夹/文件解压到整合包根目录并覆盖同名文件。首次点击「进入游戏」时，启动器会自动把约 4.3 GB 的 `offline_cache` 复制到 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros`，复制完成后再启动客户端；之后断网也能进入游戏。请保留整合包根目录下的 `offline_cache`，清理缓存后还会再次用到。
 
-1. 解压后可得到 `RiseOfEros_client`、`RiseOfEros_Server` 和登录器等文件，放在同一英文路径下；如使用轻量包，请先补齐原版客户端并应用补丁。完整包用户请再覆盖上述离线补丁。
+1. 解压后可得到 `RiseOfEros_client`、`RiseOfEros_Server` 和启动器等文件，放在同一英文路径下；如使用轻量包，请先补齐原版客户端并应用补丁。完整包用户请再覆盖上述离线补丁。
 2. 打开 `RiseOfEros.OfflineLauncher.exe`，创建或登录本地账户。
-3. 点击「进入游戏」，登录器会一键启动本地服务端和客户端。不用手动开终端；保留服务端的数据目录即可保留本地存档。登录器上的「停止服务」按钮可单独关闭本地服务端。
+3. 点击「启动服务」手动启动本地服务端，再点击「进入游戏」启动客户端。不用手动开终端；保留服务端的数据目录即可保留本地存档。启动器上的「停止服务」按钮可单独关闭本地服务端。
 
 ## 开发与配置
 
@@ -33,7 +33,7 @@ go build -trimpath -o bin/riseofeseros.exe ./cmd/riseofeseros
 ```
 
 - `RiseOfEros_Server/`：服务端源码。`configs/config.json` 设置 `data_dir`（相对于配置文件）与 HTTP、游戏探针、HTTPS API、GM 后台监听地址。默认仅监听本机；GM 后台不要对公网开放。
-- 公开源码仅包含服务端。离线登录器与客户端补丁仅随整合发行包提供，不入 Git；登录器只认同级目录中的 `RiseOfEros_client/RiseOfEros.exe` 与 `RiseOfEros_Server/riseofeseros.exe`，不用配置路径。
+- 公开源码仅包含服务端。离线启动器与客户端补丁仅随整合发行包提供，不入 Git；启动器只认同级目录中的 `RiseOfEros_client/RiseOfEros.exe` 与 `RiseOfEros_Server/riseofeseros.exe`，不用配置路径。
 - 从源码编译不等于安装完整游戏：还需要兼容的客户端补丁及服务端启动数据。Git 仓库不包含原版客户端整包或个人存档。
 
 ## 反馈问题与日志
@@ -46,7 +46,7 @@ go build -trimpath -o bin/riseofeseros.exe ./cmd/riseofeseros
 
 | 日志 | 位置 | 说明 |
 |------|------|------|
-| 服务端日志 | `RiseOfEros_Server\launcher-server.log` | 整合包根目录下的 `RiseOfEros_Server` 文件夹里，由登录器启动服务端时写出；服务端报错、端口冲突、接口异常都看这里。从源码手工启动服务端时直接输出在终端。 |
+| 服务端日志 | `RiseOfEros_Server\launcher-server.log` | 整合包根目录下的 `RiseOfEros_Server` 文件夹里，由启动器启动服务端时写出；服务端报错、端口冲突、接口异常都看这里。从源码手工启动服务端时直接输出在终端。 |
 | 客户端日志 | `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros\Player.log` | 本次运行的客户端日志；同目录的 `Player-prev.log` 是上一次运行的日志，卡死/闪退后重启过的请两个都带上。 |
 
 快速打开客户端日志目录：按 `Win + R`，粘贴 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros` 回车，即可看到 `Player.log` 和 `Player-prev.log`。

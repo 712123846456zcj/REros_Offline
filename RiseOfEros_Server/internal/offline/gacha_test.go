@@ -206,8 +206,9 @@ func TestGachaPoolConfig(t *testing.T) {
 	if p.luckID != residentLuck || p.ticketID != residentTicket || p.counterID != residentPool {
 		t.Fatalf("pool state parsed wrong: luck=%q ticket=%q counterID=%q", p.luckID, p.ticketID, p.counterID)
 	}
-	if len(p.rewards) != 74 {
-		t.Fatalf("resident rewards=%d, want 74", len(p.rewards))
+	// 26 现有战装 + 111 补齐的可玩战装 + 48 神器 = 185。
+	if len(p.rewards) != 185 {
+		t.Fatalf("resident rewards=%d, want 185", len(p.rewards))
 	}
 }
 

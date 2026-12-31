@@ -131,10 +131,18 @@ func parseProfileProgress(mod []byte) (profileProgress, bool) {
 }
 
 // applyProfileExp 给 profile 模块加经验并按 PlayerLevels 升级，重写 #6/#7，其余字段原样保留。
+// 新档的 login_initial 回放里 profile 只有 #7（下一级阈值）而没有 #6，这里按 1 级 0 经验补建 #6；
+// 只带 #6 缺 #7 的回放档则按 PlayerLevels 补阈值。
 func (s *Server) applyProfileExp(mod []byte, gain uint64) ([]byte, profileProgress, bool) {
 	p, ok := parseProfileProgress(mod)
 	if !ok {
-		return nil, p, false
+		p = profileProgress{level: 1}
+	}
+	if p.level == 0 {
+		p.level = 1
+	}
+	if p.need == 0 {
+		p.need = s.expToNext(int(p.level))
 	}
 	if gain == 0 {
 		return mod, p, true
@@ -150,18 +158,29 @@ func (s *Server) applyProfileExp(mod []byte, gain uint64) ([]byte, profileProgre
 		}
 		p.need = next
 	}
-	out := make([]byte, 0, len(mod)+8)
+	out := make([]byte, 0, len(mod)+16)
+	var saw6, saw7 bool
 	for _, f := range mustFields(mod) {
 		switch {
 		case f.Num == 6 && f.Wire == 2:
 			body := pbwire.AppendUvarint(nil, 1, p.level)
 			body = pbwire.AppendUvarint(body, 2, p.exp)
 			out = pbwire.AppendBytes(out, 6, body)
+			saw6 = true
 		case f.Num == 7 && f.Wire == 0:
 			out = pbwire.AppendUvarint(out, 7, p.need)
+			saw7 = true
 		default:
 			out = appendField(out, f)
 		}
+	}
+	if !saw6 {
+		body := pbwire.AppendUvarint(nil, 1, p.level)
+		body = pbwire.AppendUvarint(body, 2, p.exp)
+		out = pbwire.AppendBytes(out, 6, body)
+	}
+	if !saw7 {
+		out = pbwire.AppendUvarint(out, 7, p.need)
 	}
 	return out, p, true
 }

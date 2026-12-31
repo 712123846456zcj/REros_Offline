@@ -211,8 +211,8 @@ func TestOfflineAccountFreshStartFromReplaySurvivesRestart(t *testing.T) {
 		if s.currentOfflineAccountIDLocked() != account.ID || !s.usesFreshStart() {
 			t.Fatal("active fresh account lost")
 		}
-		if vip, exp := ProfileVip(s.loginBody); vip != 1 || exp != 0 {
-			t.Fatalf("fresh VIP=%d exp=%d", vip, exp)
+		if vip, exp := ProfileVip(s.loginBody); vip != StartVipLevel || exp != StartVipExp {
+			t.Fatalf("fresh VIP=%d exp=%d, want %d/%d", vip, exp, StartVipLevel, StartVipExp)
 		}
 		_, blocks, err := splitBlk2(s.loginBody)
 		if err != nil {
@@ -246,6 +246,109 @@ func TestOfflineAccountFreshStartFromReplaySurvivesRestart(t *testing.T) {
 	}
 	if mails, err := Mails(updated); err != nil || len(mails) != 1 || mails[0].ID != sent.ID {
 		t.Fatalf("first mail=%v, %v", mails, err)
+	}
+}
+
+func TestOfflineAccountLegacyVipPromotedOnActivation(t *testing.T) {
+	s := testOfflineAccountServer(t)
+	if _, err := s.registerOfflineAccountLocked("alice", "alice-password", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	bob, err := s.registerOfflineAccountLocked("bob", "bob-password", "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := applyOfflineNickname(s.offlineStarterLogin, bob.Nickname)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vip, exp := ProfileVip(legacy); vip != 1 || exp != 0 {
+		t.Fatalf("legacy fixture VIP=%d exp=%d, want 1/0", vip, exp)
+	}
+	if _, err := s.loginOfflineAccountLocked("alice", "alice-password"); err != nil {
+		t.Fatal(err)
+	}
+	if s.currentOfflineAccountIDLocked() == bob.ID {
+		t.Fatal("bob is still active; switching precondition failed")
+	}
+	path := s.offlineProfilePath(bob.ID)
+	if err := os.WriteFile(path, legacy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.loginOfflineAccountLocked("bob", "bob-password"); err != nil {
+		t.Fatal(err)
+	}
+	if vip, exp := ProfileVip(s.loginBody); vip != StartVipLevel || exp != StartVipExp {
+		t.Fatalf("activated legacy VIP=%d exp=%d, want %d/%d", vip, exp, StartVipLevel, StartVipExp)
+	}
+	disk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vip, exp := ProfileVip(disk); vip != StartVipLevel || exp != StartVipExp {
+		t.Fatalf("persisted legacy VIP=%d exp=%d, want %d/%d", vip, exp, StartVipLevel, StartVipExp)
+	}
+}
+
+func TestOfflineAccountLegacyVipPromotedOnStartup(t *testing.T) {
+	dir := t.TempDir()
+	replay := filepath.Join(dir, "replay")
+	if err := os.Mkdir(replay, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"login.proto", "login_initial.proto", "sdk_player.json", "storage.proto"} {
+		body, err := os.ReadFile(filepath.Join("..", "..", "data", "replay", name))
+		if errors.Is(err, os.ErrNotExist) {
+			t.Skipf("local replay fixture %s unavailable", name)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(replay, name), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacy, err := os.ReadFile(filepath.Join(replay, "login.proto"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, blocks, err := splitBlk2(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, _, profile, err := loginModule(blocks, 2)
+	if err != nil || idx < 0 {
+		t.Fatalf("legacy fixture profile=%d, %v", idx, err)
+	}
+	blocks, err = setLoginModule(blocks, idx, 2, setProfileVip(profile, 1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy = rebuildBlk2(top, blocks)
+	if vip, exp := ProfileVip(legacy); vip != 1 || exp != 0 {
+		t.Fatalf("legacy fixture VIP=%d exp=%d, want 1/0", vip, exp)
+	}
+	statePath := filepath.Join(dir, "state", "login.proto")
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, legacy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s, err := New(dir, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vip, exp := ProfileVip(s.loginBody); vip != StartVipLevel || exp != StartVipExp {
+		t.Fatalf("startup legacy VIP=%d exp=%d, want %d/%d", vip, exp, StartVipLevel, StartVipExp)
+	}
+	disk, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vip, exp := ProfileVip(disk); vip != StartVipLevel || exp != StartVipExp {
+		t.Fatalf("persisted startup legacy VIP=%d exp=%d, want %d/%d", vip, exp, StartVipLevel, StartVipExp)
 	}
 }
 
@@ -287,6 +390,7 @@ func TestOfflineAccountGMEndpoints(t *testing.T) {
 	mux.HandleFunc("/api/offline/account/register", s.gmOfflineAccountRegister)
 	mux.HandleFunc("/api/offline/account/login", s.gmOfflineAccountLogin)
 	mux.HandleFunc("/api/offline/account/nickname", s.gmOfflineAccountNickname)
+	mux.HandleFunc("/api/offline/account/delete", s.gmOfflineAccountDelete)
 	request := func(path, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
@@ -310,5 +414,122 @@ func TestOfflineAccountGMEndpoints(t *testing.T) {
 	mux.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/api/offline/account", nil))
 	if get.Code != http.StatusOK || !bytes.Contains(get.Body.Bytes(), []byte(`"guest":false`)) || !bytes.Contains(get.Body.Bytes(), []byte(`"username":"tester"`)) {
 		t.Fatalf("account status=%d body=%s", get.Code, get.Body.String())
+	}
+	deleted := request("/api/offline/account/delete", `{"username":"tester"}`)
+	if deleted.Code != http.StatusOK || !bytes.Contains(deleted.Body.Bytes(), []byte(`"guest":true`)) {
+		t.Fatalf("delete status=%d body=%s", deleted.Code, deleted.Body.String())
+	}
+	after := httptest.NewRecorder()
+	mux.ServeHTTP(after, httptest.NewRequest(http.MethodGet, "/api/offline/account", nil))
+	if after.Code != http.StatusOK || !bytes.Contains(after.Body.Bytes(), []byte(`"guest":true`)) || bytes.Contains(after.Body.Bytes(), []byte(`"username":"tester"`)) {
+		t.Fatalf("account status after delete=%d body=%s", after.Code, after.Body.String())
+	}
+	again := request("/api/offline/account/delete", `{"username":"tester"}`)
+	if again.Code == http.StatusOK {
+		t.Fatalf("second delete unexpectedly succeeded: %s", again.Body.String())
+	}
+}
+
+func TestOfflineAccountDeleteRemovesAccountAndProfile(t *testing.T) {
+	s := testOfflineAccountServer(t)
+	alice, err := s.registerOfflineAccountLocked("alice", "alice-password", "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := s.registerOfflineAccountLocked("bob", "bob-password", "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.gachaCount = 3
+	s.saveProgressLocked()
+
+	if _, err := s.deleteOfflineAccountLocked("alice", "wrong-password"); err == nil {
+		t.Fatal("wrong password accepted for delete")
+	}
+	if _, err := s.deleteOfflineAccountLocked("nobody", ""); err == nil {
+		t.Fatal("unknown account accepted for delete")
+	}
+	if _, ok := s.offlineAccounts["alice"]; !ok {
+		t.Fatal("failed delete removed the account")
+	}
+	deleted, err := s.deleteOfflineAccountLocked("alice", "alice-password")
+	if err != nil || deleted.ID != alice.ID {
+		t.Fatalf("delete alice = %+v, %v", deleted, err)
+	}
+	if _, ok := s.offlineAccounts["alice"]; ok {
+		t.Fatal("alice still registered")
+	}
+	if _, err := os.Stat(filepath.Join(s.offlineRoot(), offlineProfileDir, alice.ID)); !os.IsNotExist(err) {
+		t.Fatalf("alice profile still exists: %v", err)
+	}
+	if s.currentOfflineAccountIDLocked() != bob.ID || s.gachaCount != 3 {
+		t.Fatalf("deleting an inactive account changed the active save: id=%s draws=%d", s.currentOfflineAccountIDLocked(), s.gachaCount)
+	}
+
+	if _, err := s.deleteOfflineAccountLocked("bob", "bob-password"); err != nil {
+		t.Fatal(err)
+	}
+	if s.offlineAccount != nil || len(s.offlineAccounts) != 0 || s.offlinePrimaryID != "" {
+		t.Fatalf("last account delete left state: account=%+v accounts=%d primary=%q", s.offlineAccount, len(s.offlineAccounts), s.offlinePrimaryID)
+	}
+	if _, err := os.Stat(s.offlineAccountPath()); !os.IsNotExist(err) {
+		t.Fatalf("account registry still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.offlineRoot(), offlineProfileDir, bob.ID)); !os.IsNotExist(err) {
+		t.Fatalf("bob profile still exists: %v", err)
+	}
+	if s.gachaCount != 0 || s.cleared || s.signedIn || s.stateDir != s.offlineRoot() {
+		t.Fatalf("guest state was not reset: draws=%d stateDir=%s", s.gachaCount, s.stateDir)
+	}
+
+	carol, err := s.registerOfflineAccountLocked("carol", "carol-password", "Carol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.currentOfflineAccountIDLocked() != carol.ID || s.offlinePrimaryID != "" {
+		t.Fatalf("new account after wipe = %+v primary=%q", s.offlineAccount, s.offlinePrimaryID)
+	}
+	if _, err := os.Stat(s.offlineProfilePath(carol.ID)); err != nil {
+		t.Fatalf("new account profile missing: %v", err)
+	}
+}
+
+func TestOfflineAccountLegacyPrimaryDeleteKeepsSharedState(t *testing.T) {
+	s := testOfflineAccountServer(t)
+	account := offlineAccountIdentity("offline-player", time.Now())
+	legacy, err := json.Marshal(map[string]any{"name": "旧档", "id": account.ID, "user_facing_id": account.UserFacingID, "mode": "email"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.offlineAccountPath(), legacy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.offlineRoot(), "login.proto"), s.loginBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.loadOfflineAccountLocked(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.registerOfflineAccountLocked("offline-player", "old-password", "旧档"); err != nil {
+		t.Fatal(err)
+	}
+	if s.stateDir != s.offlineRoot() {
+		t.Fatalf("legacy primary stateDir = %s", s.stateDir)
+	}
+	s.saveProgressLocked()
+	modes := filepath.Join(s.offlineRoot(), gachaModeFile)
+	if err := os.WriteFile(modes, []byte(`{"*":{"mode":"random_ssr"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.deleteOfflineAccountLocked("offline-player", "old-password"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"login.proto", "storage.proto", "progress.json", offlineAccountFile} {
+		if _, err := os.Stat(filepath.Join(s.offlineRoot(), name)); !os.IsNotExist(err) {
+			t.Fatalf("%s still exists after primary delete: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(modes); err != nil {
+		t.Fatalf("shared gacha modes removed with primary profile: %v", err)
 	}
 }

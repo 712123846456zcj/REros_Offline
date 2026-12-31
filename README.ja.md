@@ -1,6 +1,6 @@
 # Rise of Eros コミュニティ版（オフライン）
 
-[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Русский](README.ru.md)
 
 Rise of Eros の公式クライアントを自分の PC 上のサーバーにつないで遊ぶ、無料のオープンソース・コミュニティプロジェクトです。公式のオンラインサービスや実際の決済には接続しません。
 

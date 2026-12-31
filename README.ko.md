@@ -1,6 +1,6 @@
 # Rise of Eros 커뮤니티 오프라인판
 
-[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Русский](README.ru.md)
 
 Rise of Eros 원본 클라이언트를 내 PC의 서버에 연결해 플레이하는 무료 오픈소스 커뮤니티 프로젝트입니다. 공식 온라인 서비스와 실제 결제에는 연결하지 않습니다.
 

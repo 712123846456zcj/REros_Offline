@@ -1,6 +1,6 @@
 # Rise of Eros 社群離線版
 
-[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Русский](README.ru.md)
 
 Rise of Eros（慾神幻想）的免費開源社群離線專案。使用原版客戶端連線至自己電腦上的伺服器，不連接官方線上服務或真實付款系統。
 

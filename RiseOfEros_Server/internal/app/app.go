@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/eros-offline/riseofeseros/internal/config"
@@ -42,10 +43,37 @@ func (a *App) Run(ctx context.Context) error {
 		return err
 	}
 
+	var cdnProvider atomic.Pointer[offline.Server]
+	var offHandler atomic.Pointer[http.Handler]
+	sdkHTTP := func(w http.ResponseWriter, r *http.Request) {
+		if h := offHandler.Load(); h != nil {
+			(*h).ServeHTTP(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	})
+	// Erolabs SDK 初始化走明文 HTTP；本地 APIConfig 把它的 conf/api/v2 指到本机 8080，
+	// 这些请求交给离线回放面处理（登录、钱包等 JSON 路由在那边）。
+	mux.HandleFunc("/conf/v2/", sdkHTTP)
+	mux.HandleFunc("/api/v2/", sdkHTTP)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if off := cdnProvider.Load(); off != nil && off.ServeOfflineCDN(w, r) {
+			return
+		}
+		if r.URL.Path != "/" {
+			a.log.Info("http8080 unmatched", "method", r.Method, "uri", r.URL.RequestURI(), "ua", r.UserAgent())
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.RawQuery != "" {
+			a.log.Info("http8080 root query", "uri", r.URL.RequestURI(), "ua", r.UserAgent())
+		}
+		w.WriteHeader(http.StatusOK)
 	})
 	srv := &http.Server{Handler: mux}
 
@@ -134,7 +162,10 @@ func (a *App) Run(ctx context.Context) error {
 			} else if n > 0 {
 				a.log.Info("inventory leftovers pruned", "items", n)
 			}
-			apiSrv = &http.Server{Handler: off.Handler(), TLSConfig: tlsCfg}
+			cdnProvider.Store(off)
+			h := off.Handler()
+			offHandler.Store(&h)
+			apiSrv = &http.Server{Handler: h, TLSConfig: tlsCfg}
 			go func() {
 				a.log.Info("offline api listening", "addr", apiLn.Addr().String())
 				if err := apiSrv.Serve(tls.NewListener(apiLn, tlsCfg)); err != nil && !errors.Is(err, http.ErrServerClosed) {

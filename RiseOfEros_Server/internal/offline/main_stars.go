@@ -4,11 +4,13 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
@@ -70,6 +72,9 @@ func (s *Server) progressHandler(stage func(*itemGrant, string, []byte) (int, er
 			}
 		}
 		s.mu.Unlock()
+		if strings.HasPrefix(r.URL.Path, "/player/artifact/") || strings.HasPrefix(r.URL.Path, "/player/equipment/") {
+			s.log.Info("artifact progress body", "path", r.URL.Path, "len", len(body), "hex", hex.EncodeToString(body))
+		}
 		if err != nil {
 			s.log.Warn("progress rejected", "path", r.URL.Path, "status", status, "err", err)
 			http.Error(w, err.Error(), status)

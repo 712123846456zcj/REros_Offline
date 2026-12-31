@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
@@ -107,10 +108,116 @@ func mailItems(mail []byte) []stageRewardItem {
 			}
 		}
 		if it.ID != "" && it.Count > 0 {
+			it.Kind = mailCanonicalKind(it.ID, it.Kind)
 			out = append(out, it)
 		}
 	}
 	return out
+}
+
+// mailCanonicalKind 把邮件附件类型归一为游戏内实例 kind。
+// 历史 GM 曾把 items.csv 的 type 列（如 Offense / Artifact 之外的展示类型）当附件类型，
+// 客户端图标解析失败显示 ???，领取时也会错落进背包模块 3。
+// 按物品 id 前缀还原实例 kind（artifact_ → Artifact，suit_ → BattleSuit，eqpt_ → Equipment）。
+func mailCanonicalKind(id, kind string) string {
+	switch {
+	case strings.HasPrefix(id, "artifact_"):
+		return "Artifact"
+	case strings.HasPrefix(id, "suit_"):
+		return "BattleSuit"
+	case strings.HasPrefix(id, "eqpt_"):
+		return "Equipment"
+	}
+	return kind
+}
+
+// normalizeMailAttachment 归一化单封邮件（entry = Mail proto）里 #7 附件的类型字段（#2）。
+func normalizeMailAttachment(entry []byte) ([]byte, bool) {
+	fs, err := pbwire.Decode(entry)
+	if err != nil {
+		return entry, false
+	}
+	changed := false
+	for i, f := range fs {
+		if f.Num != 7 || f.Wire != 2 {
+			continue
+		}
+		itemFields, derr := pbwire.Decode(f.Data)
+		if derr != nil {
+			continue
+		}
+		var id, kind string
+		for _, y := range itemFields {
+			switch y.Num {
+			case 1:
+				id = string(y.Data)
+			case 2:
+				kind = string(y.Data)
+			}
+		}
+		if id == "" {
+			continue
+		}
+		canonical := mailCanonicalKind(id, kind)
+		if canonical == kind {
+			continue
+		}
+		replaced := false
+		for j := range itemFields {
+			if itemFields[j].Num == 2 && itemFields[j].Wire == 2 {
+				itemFields[j].Data = []byte(canonical)
+				replaced = true
+			}
+		}
+		if !replaced {
+			itemFields = append(itemFields, pbwire.Field{Num: 2, Wire: 2, Data: []byte(canonical)})
+		}
+		fs[i].Data = encodeFields(itemFields)
+		changed = true
+	}
+	if !changed {
+		return entry, false
+	}
+	return encodeFields(fs), true
+}
+
+// normalizeMailAttachmentKinds 在登录快照里把邮箱模块（10）全部邮件附件的类型归一。
+// 返回归一后的 login 与是否有改动（调用方负责落盘）。
+func normalizeMailAttachmentKinds(login []byte) ([]byte, bool, error) {
+	top, blocks, err := splitBlk2(login)
+	if err != nil {
+		return login, false, err
+	}
+	mailIdx := findMailBlock(blocks)
+	if mailIdx < 0 {
+		return login, false, errors.New("mail block not found")
+	}
+	fieldIdx, entries, err := mailEntriesField(blocks, mailIdx)
+	if err != nil {
+		return login, false, err
+	}
+	changed := false
+	for i, e := range entries {
+		if e.Num != 1 || e.Wire != 2 {
+			continue
+		}
+		if fixed, ch := normalizeMailAttachment(e.Data); ch {
+			entries[i].Data = fixed
+			changed = true
+		}
+	}
+	if !changed {
+		return login, false, nil
+	}
+	fs, err := blockFields(blocks, mailIdx)
+	if err != nil {
+		return login, false, err
+	}
+	fs[fieldIdx].Data = encodeFields(entries)
+	if err := setBlockFields(blocks, mailIdx, fs); err != nil {
+		return login, false, err
+	}
+	return rebuildBlk2(top, blocks), true, nil
 }
 
 // mailEntriesField 找到模块 10 里承载邮件条目的字段，返回字段下标与解码后的 repeated 条目。
@@ -191,12 +298,13 @@ func (s *Server) commitMailboxRedeemLocked(ids []string, now uint64) ([]byte, in
 		return nil, http.StatusConflict, errors.New("mailbox redeem: nothing to claim")
 	}
 
-	// 入账附件（堆叠进背包；实例类进模块 5/7/8）。
+	// 入账附件（堆叠进背包；实例类进模块 5/7/8），同时拿到每条附件的奖励展示记录。
 	login := s.loginBody
 	instMods := map[int]bool{}
+	var records [][]byte
 	if len(items) > 0 {
 		var gerr error
-		login, instMods, gerr = s.grantStageItemsLocked(login, items, now)
+		login, instMods, records, gerr = s.grantStageItemsLocked(login, items, now)
 		if gerr != nil {
 			return nil, http.StatusInternalServerError, gerr
 		}
@@ -254,8 +362,8 @@ func (s *Server) commitMailboxRedeemLocked(ids []string, now uint64) ([]byte, in
 	// 响应 delta：奖励记录组（只放堆叠类，形态同关卡结算的 GainItemEvent）+ 背包 +
 	// 实例模块 + 邮箱模块 + 修订号。
 	delta := []byte(nil)
-	if shown := stackableRewards(items); len(shown) > 0 {
-		delta = pbwire.AppendBytes(delta, 1, stageRewardGroup(shown, ""))
+	if len(records) > 0 {
+		delta = pbwire.AppendBytes(delta, 1, rewardRecordGroup(records, ""))
 	}
 	if envIdx, _, _, e := loginModule(blocks, 3); e == nil && envIdx >= 0 {
 		delta = pbwire.AppendBytes(delta, 2, pbwire.AppendBytes(nil, 3, mustModule(blocks, envIdx, 3)))

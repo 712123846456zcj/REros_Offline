@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strings"
 
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
 )
@@ -22,7 +23,9 @@ const (
 type missionRewardSelection struct {
 	ids        map[uint64]int // zero = unscoped; 12 = explicit weekly
 	batchGroup int            // daily or weekly tasks and activity chests; zero for single claims
-	eventID    uint64         // single explicit claim in the observed guided event track
+	eventKey   string         // activity key for #2 event-mission selectors
+	eventTrack string         // track key inside the activity
+	eventID    uint64         // single explicit claim in the selected event track
 }
 
 func parseMissionRewardSelection(body []byte) (missionRewardSelection, error) {
@@ -43,11 +46,18 @@ func parseMissionRewardSelection(body []byte) (missionRewardSelection, error) {
 		return missionRewardSelection{}, errors.New("invalid recurring mission batch category")
 	}
 	if len(fields) == 1 && fields[0].Num == 2 && fields[0].Wire == 2 {
-		id, err := parseGuidedMissionSelector(fields[0].Data)
+		key, track, id, err := parseEventMissionSelector(fields[0].Data)
 		if err != nil {
 			return missionRewardSelection{}, err
 		}
-		return missionRewardSelection{eventID: id}, nil
+		if key == guidedEventKey {
+			if track != guidedEventTrack {
+				return missionRewardSelection{}, errors.New("unsupported event mission selector")
+			}
+		} else if !strings.HasPrefix(key, "tutorial_") {
+			return missionRewardSelection{}, errors.New("unsupported event mission selector")
+		}
+		return missionRewardSelection{eventKey: key, eventTrack: track, eventID: id}, nil
 	}
 	ids := make(map[uint64]int, len(fields))
 	for _, f := range fields {
@@ -78,27 +88,35 @@ func parseMissionRewardSelection(body []byte) (missionRewardSelection, error) {
 	return missionRewardSelection{ids: ids}, nil
 }
 
-func parseGuidedMissionSelector(body []byte) (uint64, error) {
+// parseEventMissionSelector parses the #2 EventMission selector emitted by
+// RestContext.ReceiveEventMissionReward: {#1 event key, #2 track key, #3 mission id}.
+// The guided event and the newbie tutorial (tutorial_251223/tutorial/dayN) share
+// this exact shape, so accept any non-empty key/track pair and match it strictly
+// against saved module 9 data when claiming.
+func parseEventMissionSelector(body []byte) (string, string, uint64, error) {
 	invalid := errors.New("unsupported event mission selector")
 	fields, err := pbwire.Decode(body)
 	if err != nil || len(fields) != 3 {
-		return 0, invalid
+		return "", "", 0, invalid
 	}
-	var event, track bool
+	var event, track string
 	var id uint64
 	for _, field := range fields {
 		switch {
-		case field.Num == 1 && field.Wire == 2 && string(field.Data) == guidedEventKey && !event:
-			event = true
-		case field.Num == 2 && field.Wire == 2 && string(field.Data) == guidedEventTrack && !track:
-			track = true
+		case field.Num == 1 && field.Wire == 2 && len(field.Data) > 0 && event == "":
+			event = string(field.Data)
+		case field.Num == 2 && field.Wire == 2 && len(field.Data) > 0 && track == "":
+			track = string(field.Data)
 		case field.Num == 3 && field.Wire == 0 && field.Var > 0 && field.Var <= math.MaxInt32 && id == 0:
 			id = field.Var
 		default:
-			return 0, invalid
+			return "", "", 0, invalid
 		}
 	}
-	return id, nil
+	if event == "" || track == "" || id == 0 {
+		return "", "", 0, invalid
+	}
+	return event, track, id, nil
 }
 
 func missionValue(fields []pbwire.Field, num int) uint64 {
@@ -285,7 +303,11 @@ func missionEligible(mission []pbwire.Field, id uint64) (bool, error) {
 }
 
 func missionItems(mission []pbwire.Field, id uint64) ([]stageRewardItem, error) {
-	items, err := missionRewardItems(mission, 8, true)
+	return missionItemsMode(mission, id, false)
+}
+
+func missionItemsMode(mission []pbwire.Field, id uint64, allowStamina bool) ([]stageRewardItem, error) {
+	items, err := missionRewardItemsMode(mission, 8, true, allowStamina)
 	if err != nil {
 		return nil, fmt.Errorf("%w for mission %d", err, id)
 	}
@@ -293,13 +315,17 @@ func missionItems(mission []pbwire.Field, id uint64) ([]stageRewardItem, error) 
 }
 
 func missionRewardItems(fields []pbwire.Field, number int, allowExp bool) ([]stageRewardItem, error) {
+	return missionRewardItemsMode(fields, number, allowExp, false)
+}
+
+func missionRewardItemsMode(fields []pbwire.Field, number int, allowExp, allowStamina bool) ([]stageRewardItem, error) {
 	var rewards []stageRewardItem
 	for _, f := range fields {
 		if f.Num != number || f.Wire != 2 {
 			continue
 		}
 		it, ok := parseStageRewardItem(f.Data)
-		if !ok || it.Count == 0 || it.Count > math.MaxInt32 || isInstanceKind(it.Kind) || it.Kind == "MissionPoint" || it.Kind == "Stamina" || it.Kind == "ProductNode" || (it.Kind == "Exp" && (!allowExp || it.ID != "exp")) {
+		if !ok || it.Count == 0 || it.Count > math.MaxInt32 || isInstanceKind(it.Kind) || it.Kind == "MissionPoint" || it.Kind == "ProductNode" || (it.Kind == "Stamina" && !allowStamina) || (it.Kind == "Exp" && (!allowExp || it.ID != "exp")) {
 			return nil, errors.New("unsupported reward")
 		}
 		rewards = append(rewards, it)
@@ -341,16 +367,20 @@ func findMissionChild(parent []pbwire.Field, number int, key pbwire.Field) (int,
 	return index, child, nil
 }
 
-func claimGuidedMission(module []byte, id uint64) ([]byte, []stageRewardItem, error) {
+// claimGuidedMission and the newbie tutorial track share one event mission
+// layout: module 9.#13 activity key -> #3 track key -> #3 mission entry.
+// Newbie missions also carry #13 activity points and an activity-level #5
+// point state; points are accumulated in the same transaction as the claim.
+func claimEventMission(module []byte, eventKey, trackKey string, id uint64) ([]byte, []stageRewardItem, error) {
 	groups, err := pbwire.Decode(module)
 	if err != nil {
 		return nil, nil, err
 	}
-	g, event, err := findMissionChild(groups, 13, pbwire.Field{Wire: 2, Data: []byte(guidedEventKey)})
+	g, event, err := findMissionChild(groups, 13, pbwire.Field{Wire: 2, Data: []byte(eventKey)})
 	if err != nil {
 		return nil, nil, err
 	}
-	t, track, err := findMissionChild(event, 3, pbwire.Field{Wire: 2, Data: []byte(guidedEventTrack)})
+	t, track, err := findMissionChild(event, 3, pbwire.Field{Wire: 2, Data: []byte(trackKey)})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -359,18 +389,46 @@ func claimGuidedMission(module []byte, id uint64) ([]byte, []stageRewardItem, er
 		return nil, nil, err
 	}
 	eligible, err := missionEligible(mission, id)
-	if err != nil || !eligible {
-		return module, nil, err
+	if err != nil {
+		return nil, nil, err
 	}
-	if missionValue(mission, 13) != 0 {
-		return nil, nil, fmt.Errorf("unsupported event mission points for mission %d", id)
+	if !eligible {
+		if missionValue(mission, 11) != 0 {
+			return module, nil, nil
+		}
+		return module, nil, nil
 	}
-	rewards, err := missionItems(mission, id)
+	rewards, err := missionItemsMode(mission, id, eventKey != guidedEventKey)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(rewards) == 0 {
 		return nil, nil, fmt.Errorf("missing rewards for event mission %d", id)
+	}
+	if points := missionValue(mission, 13); points > 0 {
+		if eventKey == guidedEventKey {
+			return nil, nil, fmt.Errorf("unsupported event mission points for mission %d", id)
+		}
+		if points > math.MaxInt32 {
+			return nil, nil, fmt.Errorf("invalid event mission points for mission %d", id)
+		}
+		pointIdx := -1
+		for i, f := range event {
+			if f.Num == 5 && f.Wire == 2 {
+				if pointIdx >= 0 {
+					return nil, nil, fmt.Errorf("ambiguous event mission point state for %s", eventKey)
+				}
+				pointIdx = i
+			}
+		}
+		if pointIdx < 0 {
+			return nil, nil, fmt.Errorf("unsupported event mission points for mission %d", id)
+		}
+		updated, _, perr := settleMissionPoints(event[pointIdx].Data, points, false)
+		if perr != nil {
+			return nil, nil, perr
+		}
+		event[pointIdx].Data = updated
 	}
 	track[m].Data, _ = setVarintField(track[m].Data, 11, 1)
 	event[t].Data = encodeFields(track)
@@ -392,7 +450,7 @@ func (s *Server) commitMissionRewardLocked(selection missionRewardSelection) ([]
 	var updatedModule []byte
 	var rewards []stageRewardItem
 	if selection.eventID != 0 {
-		updatedModule, rewards, err = claimGuidedMission(module, selection.eventID)
+		updatedModule, rewards, err = claimEventMission(module, selection.eventKey, selection.eventTrack, selection.eventID)
 	} else {
 		updatedModule, rewards, err = claimRecurringMissions(module, selection)
 	}
@@ -488,6 +546,6 @@ func (s *Server) handleMissionReward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	s.log.Info("mission reward processed", "batch_group", selection.batchGroup, "missions", len(selection.ids), "event_mission", selection.eventID, "resp_bytes", len(delta))
+	s.log.Info("mission reward processed", "batch_group", selection.batchGroup, "missions", len(selection.ids), "event_key", selection.eventKey, "event_track", selection.eventTrack, "event_mission", selection.eventID, "resp_bytes", len(delta))
 	writeProto(w, delta)
 }

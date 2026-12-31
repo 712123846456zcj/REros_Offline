@@ -190,6 +190,9 @@ func (s *Server) projectLoginPacks(login []byte) []byte {
 	out, _ := rewriteProjectionChildren(login, 2, func(snapshot []byte) ([]byte, bool) {
 		return s.projectLocalPacks(snapshot), true
 	})
+	// 资源商店精选契约投影同样作用于 /login 快照的模块 17（不落盘）。
+	out = appendSelectTicketCommoditiesToLogin(out)
+	out = convertEcoinLoginSnapshot(out)
 	return out
 }
 

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ItemRow 是 GM 物品表的一行（来自 SETTINGS_DATASET 导出的 items.csv）。
@@ -61,6 +62,46 @@ func (s *Server) LoadItemTable(path string) error {
 	return nil
 }
 
+// gmInstanceKind 把物品表里的分类 kind 映射成游戏实例 kind（模块 5/7/8 发放用）。
+func gmInstanceKind(kind string) string {
+	switch kind {
+	case "artifact":
+		return "Artifact"
+	case "suit":
+		return "BattleSuit"
+	case "equip":
+		return "Equipment"
+	}
+	return ""
+}
+
+// lookupGMItem 按 id 或名称（中/繁/英，忽略大小写）在物品表里找一行。
+// 先做精确匹配，找不到再做唯一子串匹配。
+func lookupGMItem(rows []ItemRow, query string) (ItemRow, bool) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return ItemRow{}, false
+	}
+	var partial *ItemRow
+	partialCount := 0
+	for i := range rows {
+		it := rows[i]
+		if strings.ToLower(it.ID) == q || strings.ToLower(it.NameZH) == q ||
+			strings.ToLower(it.NameTW) == q || strings.ToLower(it.NameEN) == q {
+			return it, true
+		}
+		if strings.Contains(strings.ToLower(it.ID), q) || strings.Contains(strings.ToLower(it.NameZH), q) ||
+			strings.Contains(strings.ToLower(it.NameTW), q) || strings.Contains(strings.ToLower(it.NameEN), q) {
+			partial = &rows[i]
+			partialCount++
+		}
+	}
+	if partialCount == 1 {
+		return *partial, true
+	}
+	return ItemRow{}, false
+}
+
 // Items 返回已加载的物品表行数（启动日志用）。
 func (s *Server) Items() []ItemRow {
 	s.mu.Lock()
@@ -89,6 +130,7 @@ func (s *Server) GMHandler() http.Handler {
 	mux.HandleFunc("/api/offline/account/register", s.gmOfflineAccountRegister)
 	mux.HandleFunc("/api/offline/account/login", s.gmOfflineAccountLogin)
 	mux.HandleFunc("/api/offline/account/nickname", s.gmOfflineAccountNickname)
+	mux.HandleFunc("/api/offline/account/delete", s.gmOfflineAccountDelete)
 	return mux
 }
 
@@ -171,6 +213,20 @@ func (s *Server) gmInventory(w http.ResponseWriter, r *http.Request) {
 	writeJSONObj(w, map[string]any{"items": inv})
 }
 
+// gmMaterialMaxCount: GM 发放堆叠道具（材料、货币等）的单次上限。
+const gmMaterialMaxCount int64 = 10_000_000
+
+// gmMaxCount 按 2026-12-31 GM 规范返回单次发放上限：
+//   - 非道具类型（战装/神器/装备/角色等实例类 kind != "item"）= 1
+//   - 道具类型中的装扮配件（type == ErosAccessory）= 1
+//   - 其余道具（材料、货币等）= 10,000,000
+func gmMaxCount(kind, itemType string) int64 {
+	if !strings.EqualFold(kind, "item") || strings.EqualFold(itemType, "ErosAccessory") {
+		return 1
+	}
+	return gmMaterialMaxCount
+}
+
 func (s *Server) gmGive(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -182,21 +238,53 @@ func (s *Server) gmGive(w http.ResponseWriter, r *http.Request) {
 		Count int64  `json:"count"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	if req.ID == "" || req.Count == 0 {
+	if strings.TrimSpace(req.ID) == "" || req.Count == 0 {
 		writeErr(w, errors.New("id and count required"))
 		return
 	}
-	if req.Type == "" {
-		s.mu.Lock()
-		for _, it := range s.items {
-			if it.ID == req.ID {
-				req.Type = it.Type
-				break
-			}
-		}
-		s.mu.Unlock()
+	if req.Count < 0 {
+		writeErr(w, errors.New("count must be positive"))
+		return
 	}
 	s.mu.Lock()
+	row, found := lookupGMItem(s.items, req.ID)
+	if found {
+		req.ID = row.ID
+	}
+	if req.Type == "" && found {
+		req.Type = row.Type
+	}
+	if found && req.Count > gmMaxCount(row.Kind, row.Type) {
+		max := gmMaxCount(row.Kind, row.Type)
+		s.mu.Unlock()
+		writeErr(w, fmt.Errorf("count exceeds GM limit: %s max %d", row.ID, max))
+		return
+	}
+	if !found && req.Count > gmMaterialMaxCount {
+		s.mu.Unlock()
+		writeErr(w, fmt.Errorf("count exceeds GM limit: max %d", gmMaterialMaxCount))
+		return
+	}
+	if found && req.Count > 0 {
+		if kind := gmInstanceKind(row.Kind); kind != "" && (req.Type == "" || strings.EqualFold(req.Type, kind) || strings.EqualFold(req.Type, row.Kind)) {
+			tx, err := newItemGrant(s, s.loginBody, uint64(time.Now().Unix()))
+			if err == nil {
+				err = tx.grant(shopItem{ID: row.ID, Kind: kind, Count: uint64(req.Count)})
+			}
+			if err == nil {
+				_, _, err = tx.commit(s.rev)
+			}
+			if err != nil {
+				s.mu.Unlock()
+				writeErr(w, err)
+				return
+			}
+			s.log.Info("gm give instance", "id", row.ID, "kind", kind, "count", req.Count)
+			s.mu.Unlock()
+			writeJSONObj(w, map[string]any{"ok": true, "id": row.ID, "kind": kind, "count": req.Count})
+			return
+		}
+	}
 	newLogin, item, err := GiveItem(s.loginBody, req.ID, req.Type, req.Count)
 	if err == nil {
 		// 任何物品变动都可能影响某张池子的 #9（保底货币）/ #11（抽卡货币）余额，以及各 unit 的 #4 Affordable。
@@ -255,26 +343,31 @@ func (s *Server) gmAddMail(w http.ResponseWriter, r *http.Request) {
 		req.Title = "GM 邮件"
 	}
 	s.mu.Lock()
-	itemTypes := make(map[string]string, len(s.items))
-	for _, item := range s.items {
-		itemTypes[item.ID] = item.Type
-	}
+	rows := s.items
 	s.mu.Unlock()
 	for i := range req.Items {
 		if req.Items[i].ID == "" {
 			writeErr(w, errors.New("mail attachment id required"))
 			return
 		}
-		knownType, known := itemTypes[req.Items[i].ID]
+		row, known := lookupGMItem(rows, req.Items[i].ID)
 		if !known {
 			writeErr(w, fmt.Errorf("mail attachment item %q not found in item table", req.Items[i].ID))
 			return
 		}
-		if req.Items[i].Type == "" {
-			req.Items[i].Type = knownType
+		req.Items[i].ID = row.ID
+		if kind := gmInstanceKind(row.Kind); kind != "" {
+			// 神器/战装/装备走模块 5/7/8 实例发放，附件 Type 必须用游戏内 kind。
+			req.Items[i].Type = kind
+		} else if req.Items[i].Type == "" {
+			req.Items[i].Type = row.Type
 		}
 		if req.Items[i].Count == 0 {
 			req.Items[i].Count = 1
+		}
+		if max := gmMaxCount(row.Kind, row.Type); req.Items[i].Count > uint64(max) {
+			writeErr(w, fmt.Errorf("mail attachment count exceeds GM limit: %s max %d", req.Items[i].ID, max))
+			return
 		}
 	}
 	s.mu.Lock()
@@ -468,6 +561,7 @@ const gmPage = `<!doctype html>
   header{display:flex;align-items:center;gap:14px;padding:13px 22px;background:linear-gradient(90deg,#f9e6c8,#fdf5e6);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
   header h1{font-size:17px;margin:0;letter-spacing:.5px;color:#6b3410}
   header .pill{margin-left:auto;font-size:12px;color:var(--muted)}
+  .gmnote{padding:8px 22px;font-size:12.5px;color:#8a4b1f;background:#fbebd3;border-bottom:1px solid var(--line)}
   nav{display:flex;flex-wrap:wrap;gap:8px;padding:12px 22px 0}
   nav button{background:#fdf6ea;border:1px solid var(--line);color:var(--ink);border-radius:999px;padding:7px 16px;font-size:13px;cursor:pointer}
   nav button:hover{border-color:var(--accent2)}
@@ -514,6 +608,7 @@ const gmPage = `<!doctype html>
 </head>
 <body>
 <header><h1>Rise of Eros · 离线服 GM</h1><span class="pill" id="headstat"></span></header>
+<div class="gmnote">目前GM仍未完善,推荐大家只发一些简单的SSR箱子和货币.物品库发放需要重启游戏才能看到存档变化,邮件是实时的</div>
 <nav>
   <button class="on" data-tab="items" onclick="tab('items',this)">物品库 · 发放</button>
   <button data-tab="inv" onclick="tab('inv',this)">背包</button>
@@ -538,7 +633,7 @@ const gmPage = `<!doctype html>
     <section>
       <h2>直接发放（表里没有的 id 也能填）</h2>
       <div class="row">
-        <input id="gid" placeholder="物品 id" style="width:260px">
+        <input id="gid" placeholder="物品 id 或名称" style="width:260px">
         <input id="gtype" placeholder="type（可留空按表推断）" style="width:220px">
         <input id="gcnt" type="number" value="1" min="1" style="width:82px">
         <button class="primary" onclick="giveRaw()">发放</button>
@@ -562,7 +657,7 @@ const gmPage = `<!doctype html>
       <div class="row" style="margin-bottom:8px"><input id="mexp" type="number" value="30" style="width:86px"><span class="muted">过期天数</span></div>
       <div class="row" style="margin-bottom:8px"><span class="muted">附件：</span><span id="mattach"></span></div>
       <div class="row" style="margin-bottom:10px">
-        <input id="aitem" placeholder="附件物品 id" style="width:240px">
+        <input id="aitem" placeholder="附件物品 id 或名称" style="width:240px">
         <input id="acnt" type="number" value="1" min="1" style="width:82px">
         <button class="ghost" onclick="addAttach()">添加附件</button>
       </div>
@@ -829,6 +924,10 @@ func (s *Server) gmOfflineAccountNickname(w http.ResponseWriter, r *http.Request
 	s.gmOfflineAccountAction(w, r, "nickname")
 }
 
+func (s *Server) gmOfflineAccountDelete(w http.ResponseWriter, r *http.Request) {
+	s.gmOfflineAccountAction(w, r, "delete")
+}
+
 func (s *Server) gmOfflineAccountAction(w http.ResponseWriter, r *http.Request, action string) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -854,7 +953,10 @@ func (s *Server) gmOfflineAccountAction(w http.ResponseWriter, r *http.Request, 
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSONObj(w, map[string]any{"ok": true, "guest": false, "account": account})
+	s.mu.Lock()
+	guest := s.offlineAccount == nil
+	s.mu.Unlock()
+	writeJSONObj(w, map[string]any{"ok": true, "guest": guest, "account": account})
 }
 
 func (s *Server) runOfflineAccountAction(action string, req struct {
@@ -873,6 +975,8 @@ func (s *Server) runOfflineAccountAction(action string, req struct {
 		account, err = s.loginOfflineAccountLocked(req.Username, req.Password)
 	case "nickname":
 		account, err = s.updateOfflineNicknameLocked(req.Username, req.Password, req.Nickname)
+	case "delete":
+		account, err = s.deleteOfflineAccountLocked(req.Username, req.Password)
 	default:
 		err = errors.New("unknown offline account action")
 	}

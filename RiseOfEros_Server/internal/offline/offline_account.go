@@ -1,6 +1,7 @@
 package offline
 
 import (
+	"bytes"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -450,6 +451,17 @@ func (s *Server) activateOfflineAccountLocked(account offlineAccountState, accou
 		return fmt.Errorf("读取离线存档: %w", err)
 	}
 	if !create {
+		// 0.1.0 → 0.1.1 覆盖升级：老档 VIP 低于开局值时，切号/登录同样自动抬到 VIP 17 并落盘。
+		if vip, changed := applyStartVip(nextLogin); changed {
+			nextLogin = vip
+			if err := writeAtomicFile(targetDir, loginPath, nextLogin); err != nil {
+				return fmt.Errorf("persist start vip: %w", err)
+			}
+			lv, exp := ProfileVip(nextLogin)
+			if s.log != nil {
+				s.log.Info("start vip applied on account activation", "account", account.ID, "level", lv, "exp", exp)
+			}
+		}
 		if migrated, changed := completeBlockedErosTutorial(nextStorage); changed {
 			if err := writeAtomicFile(targetDir, filepath.Join(targetDir, "storage.proto"), migrated); err != nil {
 				return fmt.Errorf("persist Eros tutorial skip flag: %w", err)
@@ -608,6 +620,97 @@ func (s *Server) updateOfflineNicknameLocked(username, password, nickname string
 		}
 		s.offlineAccounts = accounts
 	}
+	return account, nil
+}
+
+// removeOfflineProfile 删除某个账户的存档文件；主账户的存档直接落在状态根目录，
+// 只能删 login.proto/storage.proto/progress.json，不能动同目录的账户注册表与 GM 卡池模式。
+func (s *Server) removeOfflineProfile(id string, wasPrimary bool) {
+	var err error
+	if wasPrimary {
+		for _, name := range []string{"login.proto", "storage.proto", "progress.json"} {
+			if err = os.Remove(filepath.Join(s.offlineRoot(), name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				break
+			}
+		}
+	} else {
+		err = os.RemoveAll(filepath.Join(s.offlineRoot(), offlineProfileDir, id))
+		_ = os.Remove(filepath.Join(s.offlineRoot(), offlineProfileDir)) // 仅当目录已空时才会成功
+	}
+	if err != nil && s.log != nil {
+		s.log.Warn("remove offline profile failed", "account", id, "err", err)
+	}
+}
+
+// deleteOfflineAccountLocked 永久删除指定本地账户及其独立存档。
+// password 非空时先验证密码；启动器传入当前已登录账户名，不重复索要密码。
+func (s *Server) deleteOfflineAccountLocked(username, password string) (offlineAccountState, error) {
+	username, err := normalizeOfflineUsername(username)
+	if err != nil {
+		return offlineAccountState{}, errors.New("用户名不存在")
+	}
+	account, ok := s.offlineAccounts[username]
+	if !ok {
+		return offlineAccountState{}, errors.New("用户名不存在")
+	}
+	if password != "" {
+		if _, err := s.verifyOfflineAccountLocked(username, password); err != nil {
+			return offlineAccountState{}, err
+		}
+	}
+
+	remaining := make(map[string]offlineAccountState, len(s.offlineAccounts)-1)
+	for key, value := range s.offlineAccounts {
+		if key != username {
+			remaining[key] = value
+		}
+	}
+	oldPrimaryID := s.offlinePrimaryID
+	wasPrimary := account.ID == oldPrimaryID
+	newPrimaryID := oldPrimaryID
+	if wasPrimary {
+		// 主账户的根目录存档随删除失效；剩余账户都在 accounts/<id> 下，无需搬移。
+		newPrimaryID = ""
+	}
+	activeID := s.currentOfflineAccountIDLocked()
+
+	if len(remaining) == 0 {
+		if err := os.Remove(s.offlineAccountPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return offlineAccountState{}, fmt.Errorf("删除账户注册表: %w", err)
+		}
+		s.removeOfflineProfile(account.ID, wasPrimary)
+		s.offlineAccounts = remaining
+		s.offlineAccount = nil
+		s.offlinePrimaryID = ""
+		s.stateDir = s.offlineRoot()
+		s.storageState = nil
+		if len(s.guestLoginBody) > 0 {
+			s.loginBody = bytes.Clone(s.guestLoginBody)
+		}
+		s.loadProgress()
+		return account, nil
+	}
+
+	if activeID == account.ID {
+		names := make([]string, 0, len(remaining))
+		for name := range remaining {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		s.offlinePrimaryID = newPrimaryID
+		// 切换会把被删账户的内存存档写回旧目录，所以存档文件必须在切换完成后才删除。
+		if err := s.activateOfflineAccountLocked(remaining[names[0]], remaining, false); err != nil {
+			s.offlinePrimaryID = oldPrimaryID
+			return offlineAccountState{}, err
+		}
+	} else {
+		if err := s.saveOfflineAccountsLocked(activeID, newPrimaryID, remaining); err != nil {
+			return offlineAccountState{}, err
+		}
+		s.offlineAccounts = remaining
+		s.offlinePrimaryID = newPrimaryID
+	}
+	s.removeOfflineProfile(account.ID, wasPrimary)
 	return account, nil
 }
 

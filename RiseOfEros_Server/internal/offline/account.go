@@ -199,7 +199,7 @@ func findMailBlock(blk2 []pbwire.Field) int {
 			for _, e := range entries {
 				if e.Num == 1 && e.Wire == 2 {
 					hasEntries = true
-					if bytesContains(e.Data, []byte("_mail:")) {
+					if bytesContains(e.Data, []byte("_mail:")) || bytesContains(e.Data, []byte("daily_offline:")) {
 						return i
 					}
 				}
@@ -632,6 +632,13 @@ func AddMail(login []byte, title, body string, items []MailItem, expireDays int)
 }
 
 func addMail(login, fallbackTemplate []byte, title, body string, items []MailItem, expireDays int) ([]byte, Mail, error) {
+	return addMailWithMeta(login, fallbackTemplate, title, body, items, expireDays, "", "")
+}
+
+// addMailWithMeta appends a cloned template mail. When uniqueKey/sender are
+// non-empty they replace the default GM dedupe key and sender so system mail
+// (daily offline supply) can be recognized idempotently across restarts.
+func addMailWithMeta(login, fallbackTemplate []byte, title, body string, items []MailItem, expireDays int, uniqueKey, sender string) ([]byte, Mail, error) {
 	top, blk2, err := splitBlk2(login)
 	if err != nil {
 		return login, Mail{}, err
@@ -653,18 +660,12 @@ func addMail(login, fallbackTemplate []byte, title, body string, items []MailIte
 			break
 		}
 	}
-	if fieldIdx < 0 {
-		return login, Mail{}, errors.New("mail entries not found")
-	}
 	tpl := fallbackTemplate
 	for _, entry := range entries {
 		if entry.Num == 1 && entry.Wire == 2 {
 			tpl = entry.Data
 			break
 		}
-	}
-	if len(tpl) == 0 {
-		return login, Mail{}, errors.New("no template mail to clone")
 	}
 	now := uint64(time.Now().Unix())
 	if expireDays <= 0 {
@@ -679,46 +680,83 @@ func addMail(login, fallbackTemplate []byte, title, body string, items []MailIte
 	id := hex.EncodeToString(rid)
 
 	var out []byte
-	tfs, err := pbwire.Decode(tpl)
-	if err != nil {
-		return login, Mail{}, err
-	}
 	wroteItems := false
-	for _, f := range tfs {
-		switch f.Num {
-		case 1:
-			out = pbwire.AppendBytes(out, 1, []byte(id))
-		case 2:
-			out = pbwire.AppendBytes(out, 2, []byte(id))
-		case 3:
-			out = pbwire.AppendUvarint(out, 3, now)
-		case 4:
-			out = pbwire.AppendUvarint(out, 4, now)
-		case 7:
-			if !wroteItems {
-				for _, it := range items {
-					out = pbwire.AppendBytes(out, 7, itemMsg(it.ID, it.Type, it.Count))
-				}
-				wroteItems = true
-			}
-		case 10:
-			out = pbwire.AppendUvarint(out, 10, expire)
-		case 14:
-			out = pbwire.AppendUvarint(out, 14, now)
-		case 17:
-			out = pbwire.AppendBytes(out, 17, []byte(title))
-		case 18:
-			out = pbwire.AppendBytes(out, 18, []byte(body))
-		case 15:
-			out = pbwire.AppendBytes(out, 15, []byte("gm_mail:"+id+":true:all:"+templateUID(login)))
-		case 16:
-			out = pbwire.AppendBytes(out, 16, []byte("gm:"+id))
-		case 8, 9:
-			// 每封新邮件都必须从未领取、未读开始；不能继承模板邮件的状态。
-			out = pbwire.AppendUvarint(out, f.Num, 0)
-		default:
-			out = appendField(out, f)
+	if len(tpl) > 0 {
+		tfs, err := pbwire.Decode(tpl)
+		if err != nil {
+			return login, Mail{}, err
 		}
+		for _, f := range tfs {
+			switch f.Num {
+			case 1:
+				out = pbwire.AppendBytes(out, 1, []byte(id))
+			case 2:
+				out = pbwire.AppendBytes(out, 2, []byte(id))
+			case 3:
+				out = pbwire.AppendUvarint(out, 3, now)
+			case 4:
+				out = pbwire.AppendUvarint(out, 4, now)
+			case 7:
+				if !wroteItems {
+					for _, it := range items {
+						out = pbwire.AppendBytes(out, 7, itemMsg(it.ID, it.Type, it.Count))
+					}
+					wroteItems = true
+				}
+			case 10:
+				out = pbwire.AppendUvarint(out, 10, expire)
+			case 14:
+				out = pbwire.AppendUvarint(out, 14, now)
+			case 17:
+				out = pbwire.AppendBytes(out, 17, []byte(title))
+			case 18:
+				out = pbwire.AppendBytes(out, 18, []byte(body))
+			case 15:
+				key := uniqueKey
+				if key == "" {
+					key = "gm_mail:" + id + ":true:all:" + templateUID(login)
+				}
+				out = pbwire.AppendBytes(out, 15, []byte(key))
+			case 16:
+				from := sender
+				if from == "" {
+					from = "gm:" + id
+				}
+				out = pbwire.AppendBytes(out, 16, []byte(from))
+			case 8, 9:
+				// 每封新邮件都必须从未领取、未读开始；不能继承模板邮件的状态。
+				out = pbwire.AppendUvarint(out, f.Num, 0)
+			default:
+				out = appendField(out, f)
+			}
+		}
+	} else {
+		// 新账号邮箱为空，没有模板邮件可克隆；直接构造最小合法 Mail 条目。
+		out = pbwire.AppendBytes(out, 1, []byte(id))
+		out = pbwire.AppendBytes(out, 2, []byte(id))
+		out = pbwire.AppendUvarint(out, 3, now)
+		out = pbwire.AppendUvarint(out, 4, now)
+		out = pbwire.AppendBytes(out, 5, []byte(templateUID(login)))
+		for _, it := range items {
+			out = pbwire.AppendBytes(out, 7, itemMsg(it.ID, it.Type, it.Count))
+		}
+		wroteItems = true
+		out = pbwire.AppendUvarint(out, 8, 0)
+		out = pbwire.AppendUvarint(out, 9, 0)
+		out = pbwire.AppendUvarint(out, 10, expire)
+		out = pbwire.AppendUvarint(out, 14, now)
+		key := uniqueKey
+		if key == "" {
+			key = "gm_mail:" + id + ":true:all:" + templateUID(login)
+		}
+		out = pbwire.AppendBytes(out, 15, []byte(key))
+		from := sender
+		if from == "" {
+			from = "gm:" + id
+		}
+		out = pbwire.AppendBytes(out, 16, []byte(from))
+		out = pbwire.AppendBytes(out, 17, []byte(title))
+		out = pbwire.AppendBytes(out, 18, []byte(body))
 	}
 	if !wroteItems {
 		for _, it := range items {
@@ -726,7 +764,11 @@ func addMail(login, fallbackTemplate []byte, title, body string, items []MailIte
 		}
 	}
 	entries = append([]pbwire.Field{{Num: 1, Wire: 2, Data: out}}, entries...)
-	fs[fieldIdx].Data = encodeFields(entries)
+	if fieldIdx >= 0 {
+		fs[fieldIdx].Data = encodeFields(entries)
+	} else {
+		fs = append(fs, pbwire.Field{Num: 10, Wire: 2, Data: encodeFields(entries)})
+	}
 	if err := setBlockFields(blk2, idx, fs); err != nil {
 		return login, Mail{}, err
 	}

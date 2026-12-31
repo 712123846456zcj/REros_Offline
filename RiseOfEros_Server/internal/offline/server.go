@@ -45,6 +45,7 @@ type Server struct {
 	cleared103   bool                    // E28: 收到符合已观察形态的 1-3 结算请求
 	cleared102   bool                    // 是否已提交过 1-2 战斗结果（PATCH /stage/MainStageEasy0102）
 	signedIn     bool                    // 是否已调用过 /sign_in/sign（E26）
+	dailyMailOn  bool                    // New() 初始化后启用每日离线邮件（bare Server 测试保持原快照不变）
 	guideStep    int                     // 1: artifact, 2: suit, 3: team persisted
 	gachaCount   int                     // /gacha/play 调用次数（决定回放第几发的响应）
 	gachaModes   map[string]gachaMode    // GM 卡池模式覆盖（pool id 或 "*"；state/gacha_modes.json）
@@ -63,6 +64,7 @@ type Server struct {
 	rev              uint64                            // 合成/改写 delta 响应尾部的修订号（field4），必须高于客户端当前值
 
 	loginBody              []byte            // 已把 #1 字段替换为本地签发 jwt 的 /login 响应
+	guestLoginBody         []byte            // 删除全部账户后回退到游客状态所用的回放 /login 快照
 	battleStatusBody       []byte            // GET /battle_status 响应（空 protobuf）
 	stageBody              []byte            // POST /stage 响应（关卡令牌，默认/回退）
 	stageUpdateBody        []byte            // PATCH /stage/{id} 响应（战斗数据，默认/回退）
@@ -145,6 +147,7 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 		return b
 	}
 	s.loginBody = read("login.proto")
+	s.guestLoginBody = s.loginBody
 	s.battleStatusBody = read("battle_status.proto")
 	s.stageBody = read("stage_start.proto")
 	s.stageUpdateBody = read("stage_avg01a.proto")
@@ -184,9 +187,12 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 		return nil, fmt.Errorf("load local voucher table: %w", err)
 	}
 	s.partialShopsBody = appendLocalVoucherPages(s.partialShopsBody, voucherPages)
+	s.partialShopsBody = appendSelectTicketCommodities(s.partialShopsBody)
 	if err := s.configureOfflinePacks(filepath.Join(dataDir, "offline_packs.csv")); err != nil {
 		return nil, fmt.Errorf("offline packs: %w", err)
 	}
+	// 0.1.1：ECoin 退市，商店里 ECoin 计价的商品统一改为梦之晶（gem）购买。
+	s.partialShopsBody = convertEcoinShopSnapshot(s.partialShopsBody)
 	s.signInBody = read("sign_in.proto")
 	s.storageBody = read("storage.proto")
 	s.timeBody = read("time.proto")
@@ -221,6 +227,8 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	s.loadGachaModesLocked()
 	replayLogin := s.loginBody
 	s.loginBody = s.prepareLoginSnapshot(replayLogin, s.usesFreshStart())
+	s.guestLoginBody = bytes.Clone(s.loginBody)
+	s.dailyMailOn = true
 	if b, err := os.ReadFile(filepath.Join(s.stateDir, "login.proto")); err == nil && len(b) > 0 {
 		s.loginBody = s.prepareLoginSnapshot(b, s.usesFreshStart())
 		mailSource := replayLogin
@@ -311,14 +319,67 @@ func (s *Server) prepareLoginSnapshot(body []byte, fresh bool) []byte {
 		body = refreshed
 	}
 	// 开局 VIP：档案模块 #12 = LevelExp{1: level, 2: exp}；低于目标时抬到 VIP 17 / 624950 经验并落盘。
-	if fresh {
-		return body
-	}
+	// 新档（fresh）同样套用满级 VIP 17（YG 2026-12-30 反馈：新号 VIP 没内置到满级）。
 	if vip, changed := applyStartVip(body); changed {
 		body = vip
 		lv, exp := ProfileVip(vip)
 		if s.log != nil {
 			s.log.Info("start vip applied", "level", lv, "exp", exp)
+		}
+	}
+	// 角色卡池补齐全部可玩角色战装（7 个角色池；神器/配件池不动）。
+	if expanded, changed, err := applyFullCharacterPools(body); err != nil {
+		if s.log != nil {
+			s.log.Warn("gacha full character roster failed", "err", err)
+		}
+	} else if changed {
+		body = expanded
+		if s.log != nil {
+			s.log.Info("gacha character pools expanded to full roster")
+		}
+	}
+	// 全部卡池（模块 6 + 模块 34 配件池）开放时间改为常驻。
+	if scheduled, changed, err := applyPermanentPoolTimes(body); err != nil {
+		if s.log != nil {
+			s.log.Warn("gacha permanent pool times failed", "err", err)
+		}
+	} else if changed {
+		body = scheduled
+		if s.log != nil {
+			s.log.Info("gacha pool times normalized to permanent")
+		}
+	}
+	// 精选/自选池补齐默认 WISH 选择，进入卡池即可直接抽（仍可在 WISH 弹窗改选）。
+	if selected, changed, err := applyDefaultGachaSelections(body); err != nil {
+		if s.log != nil {
+			s.log.Warn("gacha default selections failed", "err", err)
+		}
+	} else if changed {
+		body = selected
+		if s.log != nil {
+			s.log.Info("gacha default selections applied")
+		}
+	}
+	// 活动任务与签到活动结束时间改为常驻，客户端不再显示限时/下架。
+	if normalized, changed, err := applyPermanentActivityTimes(body); err != nil {
+		if s.log != nil {
+			s.log.Warn("activity permanent times failed", "err", err)
+		}
+	} else if changed {
+		body = normalized
+		if s.log != nil {
+			s.log.Info("activity times normalized to permanent")
+		}
+	}
+	// 历史 GM 邮件附件类型归一（如 Offense → BattleSuit），否则客户端图标显示 ???、领取落错模块。
+	if normalized, changed, err := normalizeMailAttachmentKinds(body); err != nil {
+		if s.log != nil {
+			s.log.Warn("mail attachment kind normalization failed", "err", err)
+		}
+	} else if changed {
+		body = normalized
+		if s.log != nil {
+			s.log.Info("mail attachment kinds normalized")
 		}
 	}
 	return body
@@ -387,6 +448,19 @@ func (s *Server) Handler() http.Handler {
 				s.loginBody = synced
 			}
 		}
+		// 每个本地自然日发放一封离线补给邮件（神之玉/梦之晶/通行证代币），按日期键幂等。
+		if s.dailyMailOn {
+			if mailed, changed, err := ensureDailyOfflineMail(s.loginBody, time.Now()); err != nil {
+				s.log.Warn("daily offline mail failed", "err", err)
+			} else if changed {
+				if werr := s.writeLoginStateLocked(mailed); werr != nil {
+					s.log.Warn("daily offline mail persist failed", "err", werr)
+				} else {
+					s.loginBody = mailed
+					s.log.Info("daily offline mail granted", "date", time.Now().Format("2006-01-02"))
+				}
+			}
+		}
 		body := s.loginBody
 		ids := s.clearedStageIDsLocked()
 		projected := projectLoginStageIDs(body, ids...)
@@ -395,7 +469,8 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("/player/storage", s.handleStorage)
 	mux.HandleFunc("/time", func(w http.ResponseWriter, r *http.Request) {
-		writeProto(w, s.timeBody)
+		// 0.1.1：每日签到/补签与活动倒计时需要真实当前时间；抓包静态时间冻结会导致跨日不刷新。
+		writeJSON(w, []byte(fmt.Sprintf(`{"timestamp":%d}`, time.Now().Unix())))
 	})
 	mux.HandleFunc("/info", func(w http.ResponseWriter, r *http.Request) {
 		// 把 time 字段换成当前时间。
@@ -474,6 +549,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/gacha/play", s.handleGachaPlay)
 	mux.HandleFunc("/gacha/play/", s.handleGachaPlay)
 	mux.HandleFunc("/gacha_accessory/play/", s.handleGachaPlay)
+	mux.HandleFunc("/gacha_accessory/clear_reward/", s.handleGachaAccessoryClearReward)
+	mux.HandleFunc("/gacha_accessory/reward/", s.handleGachaAccessoryClearReward)
+	mux.HandleFunc("/gacha_accessory/", s.handleGachaAccessoryFallback)
 	// 自选 UP 卡池保存选择（E28）：写回池 #15.#2 CurrentSelections 并回模块 6 增量（见 gacha.go）。
 	mux.HandleFunc("/gacha/select", s.handleGachaSelect)
 	mux.HandleFunc("/gacha/reward", s.handleGachaReward)
@@ -515,6 +593,23 @@ func (s *Server) Handler() http.Handler {
 				writeProto(w, body)
 				return
 			case "sign_ins":
+				s.mu.Lock()
+				login := s.loginBody
+				basePartial := s.partialSignInBody
+				if len(basePartial) == 0 {
+					basePartial = s.partialSignInAfterBody
+				}
+				if len(loginModuleBlock(login, signInModule)) > 0 && len(basePartial) > 0 {
+					body, err := projectSignInPartial(basePartial, login, time.Now())
+					s.mu.Unlock()
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					writeProto(w, body)
+					return
+				}
+				s.mu.Unlock()
 				if s.isSignedIn() && len(s.partialSignInAfterBody) > 0 {
 					writeProto(w, s.partialSignInAfterBody)
 				} else if len(s.partialSignInBody) > 0 {
@@ -588,18 +683,15 @@ func (s *Server) Handler() http.Handler {
 	})
 	// 每日签到（E26）：回放在线 seq33 的奖励增量，并把模块并入 /login 快照落盘，
 	// 之后 /player/partial?proj=sign_ins 返回已签到版投影。
-	mux.HandleFunc("/sign_in/sign", func(w http.ResponseWriter, r *http.Request) {
-		body := s.signInBody
-		if len(body) == 0 {
-			body = s.missionRewardBody
-		}
-		body = s.applyCharacterDelta(body)
-		s.markSignedIn()
-		s.log.Info("sign_in sign", "len", len(body))
-		writeProto(w, body)
-	})
+	mux.HandleFunc("/sign_in/sign", s.handleSignIn)
+	mux.HandleFunc("/sign_in/resign", s.handleSignInResign)
 	// 门户（Erolabs 登录页）最小占位。
 	mux.HandleFunc(sdkWalletPath, s.handleSDKWallet)
+	// Erolabs SDK 初始化/换 token 的本地模拟（离线无外网时 SDK 会报 Init_InvalidConfig）。
+	mux.HandleFunc(sdkConfigPath, s.handleSDKConfig)
+	mux.HandleFunc(sdkCheckLoginPath, s.handleSDKCheckLoginURL)
+	mux.HandleFunc(sdkTokenAccess, s.handleSDKTokenAccess)
+	mux.HandleFunc(sdkGameStatusPath, s.handleSDKGameStatus)
 	mux.HandleFunc("/api/v2/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"code":0,"message":"ok"}`))
@@ -608,11 +700,20 @@ func (s *Server) Handler() http.Handler {
 	// 该请求发生在登录前，必须由本地服务返回与原站一致的最小 JSON。
 	mux.HandleFunc("/__offline/cdn_root", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("{\n    \"cdn_domain\": \"https://heros-download.pinkcore.net\"\n}\n"))
+		// UnityWebRequest cold downloads bypass YAHA; point the client's CDN
+		// root at the local plain-HTTP listener that serves offline_cache.
+		_, _ = w.Write([]byte("{\n    \"cdn_domain\": \"http://127.0.0.1:8080\"\n}\n"))
 	})
+	mux.HandleFunc("/player/artifact/{uid}/upgrade", s.progressHandler(s.upgradeArtifactLocked))
+	mux.HandleFunc("/player/artifact/{uid}/breakthrough", s.progressHandler(s.breakthroughArtifactLocked))
+	mux.HandleFunc("/player/artifact/{uid}/break_through", s.progressHandler(s.breakthroughArtifactLocked))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if s.serveOfflineCDN(w, r) {
 			return
+		}
+		if strings.Contains(r.URL.Path, "/player/artifact/") && r.Body != nil {
+			b, _ := io.ReadAll(r.Body)
+			s.log.Info("artifact debug", "method", r.Method, "path", r.URL.Path, "body", hex.EncodeToString(b))
 		}
 		w.WriteHeader(http.StatusOK)
 	})

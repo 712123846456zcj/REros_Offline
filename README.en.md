@@ -1,6 +1,6 @@
 # Rise of Eros Community Offline Edition
 
-[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Русский](README.ru.md)
 
 A free, open-source community project that lets the original Rise of Eros client connect to a server on your own PC. It does not connect to official online services or process real payments.
 

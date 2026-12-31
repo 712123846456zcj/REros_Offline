@@ -40,22 +40,57 @@ func (s *Server) offlineCDNDir() string {
 	return filepath.Join(filepath.Dir(root), "offline_cdn")
 }
 
+// offlinePackageRoot derives the package root from the state directory.
+// offlineStateRoot may be relative ("data/state" when the launcher starts the
+// server with WorkingDirectory=<package>/RiseOfEros_Server), so normalize it
+// to an absolute path before walking up; otherwise ".." collapses to the
+// server directory and <pkg>/offline_cache is never found.
+func (s *Server) offlinePackageRoot() string {
+	root := s.offlineStateRoot
+	if root == "" {
+		root = s.stateDir
+	}
+	if root == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	// offlineStateRoot = <package>/RiseOfEros_Server/data/state
+	return filepath.Dir(filepath.Dir(filepath.Dir(root)))
+}
+
 func (s *Server) offlineClientAssetDirs() []string {
 	var dirs []string
+	if dir := os.Getenv("REROS_OFFLINE_CACHE_DIR"); dir != "" {
+		dirs = append(dirs, filepath.Join(dir, "AssetBundles"))
+	}
+	pkgRoot := s.offlinePackageRoot()
+	// The package's offline_cache is the authoritative hot-update set that
+	// matches the local .ds metadata (assets.ds hashes/sizes). Prefer it over
+	// LocalLow, which may still hold bundles copied by an older package.
+	if pkgRoot != "" {
+		dirs = append(dirs, filepath.Join(pkgRoot, "offline_cache", "AssetBundles"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		dirs = append(dirs, filepath.Join(home, "AppData", "LocalLow", "Pinkcore", "Rise of Eros", "AssetBundles"))
+	}
 	if dir := os.Getenv("REROS_CLIENT_ASSET_DIR"); dir != "" {
 		dirs = append(dirs, dir)
 	}
 	if wd, err := os.Getwd(); err == nil {
 		dirs = append(dirs, filepath.Join(wd, "..", "RiseOfEros_client", "RiseOfEros_Data", "StreamingAssets", "AssetBundles"))
 	}
-	root := s.offlineStateRoot
-	if root == "" {
-		root = s.stateDir
+	if pkgRoot != "" {
+		dirs = append(dirs, filepath.Join(pkgRoot, "RiseOfEros_client", "RiseOfEros_Data", "StreamingAssets", "AssetBundles"))
 	}
-	// offlineStateRoot = <package>/RiseOfEros_Server/data/state
-	pkgRoot := filepath.Dir(filepath.Dir(filepath.Dir(root)))
-	dirs = append(dirs, filepath.Join(pkgRoot, "RiseOfEros_client", "RiseOfEros_Data", "StreamingAssets", "AssetBundles"))
 	return dirs
+}
+
+// ServeOfflineCDN exposes the local CDN files on the plain HTTP management
+// listener so UnityWebRequest downloads (which bypass YAHA) also stay local.
+func (s *Server) ServeOfflineCDN(w http.ResponseWriter, r *http.Request) bool {
+	return s.serveOfflineCDN(w, r)
 }
 
 // serveOfflineCDN answers the CDN/ojfn bootstrap and asset-download requests
@@ -91,9 +126,13 @@ func (s *Server) serveOfflineCDN(w http.ResponseWriter, r *http.Request) bool {
 	if file == "" {
 		return false
 	}
-	if st, err := os.Stat(file); err != nil || st.IsDir() {
+	st, err := os.Stat(file)
+	if err != nil || st.IsDir() {
 		http.NotFound(w, r)
 		return true
+	}
+	if s.log != nil && strings.HasSuffix(strings.ToLower(base), ".ab") {
+		s.log.Info("offline cdn asset", "path", p, "file", file, "bytes", st.Size())
 	}
 	http.ServeFile(w, r, file)
 	return true
