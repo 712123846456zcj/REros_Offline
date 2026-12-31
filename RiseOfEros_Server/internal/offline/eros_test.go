@@ -2,6 +2,7 @@ package offline
 
 import (
 	"bytes"
+	"sort"
 	"testing"
 
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
@@ -16,14 +17,14 @@ func erosLogin(suitIDs []string, chars map[string][]byte) []byte {
 		suits = pbwire.AppendBytes(suits, 1, gachaEntry(id, state))
 	}
 	var eros []byte
-	// 固定 key 顺序，便于断言。
-	for _, key := range []string{"character_Rana", "character_Ines", "character_Misa"} {
-		ch, ok := chars[key]
-		if !ok {
-			continue
-		}
+	keys := make([]string, 0, len(chars))
+	for key := range chars {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
 		entry := pbwire.AppendBytes(nil, 1, []byte(key))
-		entry = pbwire.AppendBytes(entry, 2, ch)
+		entry = pbwire.AppendBytes(entry, 2, chars[key])
 		eros = pbwire.AppendBytes(eros, 1, entry)
 	}
 	blk2 := []pbwire.Field{
@@ -213,5 +214,58 @@ func TestSyncErosOwnedFilmAvailability(t *testing.T) {
 				t.Fatalf("second sync changed=%v err=%v", changed, err)
 			}
 		})
+	}
+}
+
+// Sweetie Fox 的战装 id 前缀（suit_SFox_1）与蜜室人物 key（character_SweetieFox）
+// 不同，必须按 eros_unlocks 表映射解锁，而不是按前缀推导成不存在的 character_SFox。
+func TestSyncErosUnlocksMapsSweetieFoxSuit(t *testing.T) {
+	rules, err := loadErosRules()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rules.suitCharacters["suit_SFox_1"]; got != "character_SweetieFox" {
+		t.Fatalf("suit_SFox_1 maps to %q, want character_SweetieFox", got)
+	}
+	s := &Server{eros: rules}
+	login := erosLogin(
+		[]string{"suit_SFox_1"},
+		map[string][]byte{
+			"character_SweetieFox": erosChar("character_SweetieFox", 0),
+			"character_SFox":       erosChar("character_SFox", 0),
+		},
+	)
+	synced, changed, err := s.syncErosUnlocks(login)
+	if err != nil || !changed {
+		t.Fatalf("syncErosUnlocks changed=%v err=%v", changed, err)
+	}
+	if !charUnlock(t, synced, "character_SweetieFox") {
+		t.Fatal("character_SweetieFox should unlock for owned suit_SFox_1")
+	}
+	if charUnlock(t, synced, "character_SFox") {
+		t.Fatal("prefix-derived character_SFox must not be used as unlock key")
+	}
+	if _, again, err := s.syncErosUnlocks(synced); err != nil || again {
+		t.Fatalf("second sync changed=%v err=%v", again, err)
+	}
+}
+
+// 未持有 suit_SFox_1 时 character_SweetieFox 保持锁定。
+func TestSyncErosUnlocksKeepsSweetieFoxLockedWithoutSuit(t *testing.T) {
+	rules, err := loadErosRules()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{eros: rules}
+	login := erosLogin(
+		[]string{"suit_Ines_2"},
+		map[string][]byte{"character_SweetieFox": erosChar("character_SweetieFox", 0)},
+	)
+	synced, _, err := s.syncErosUnlocks(login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if charUnlock(t, synced, "character_SweetieFox") {
+		t.Fatal("character_SweetieFox should stay locked without its suit")
 	}
 }

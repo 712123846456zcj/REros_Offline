@@ -371,6 +371,13 @@ func (s *Server) prepareLoginSnapshot(body []byte, fresh bool) []byte {
 			s.log.Info("activity times normalized to permanent")
 		}
 	}
+	// 商店页与商品时限统一永久化（常驻写法 {10800, 2019697200}），去掉限时下架倒计时。
+	if permanent := applyPermanentShopLoginTimes(body); !bytes.Equal(permanent, body) {
+		body = permanent
+		if s.log != nil {
+			s.log.Info("shop times normalized to permanent")
+		}
+	}
 	// 历史 GM 邮件附件类型归一（如 Offense → BattleSuit），否则客户端图标显示 ???、领取落错模块。
 	if normalized, changed, err := normalizeMailAttachmentKinds(body); err != nil {
 		if s.log != nil {
@@ -580,6 +587,26 @@ func (s *Server) Handler() http.Handler {
 	// 大厅进入章节时的投影数据（E20）；按教学进度返回通关态投影（E22/E23），避免教程循环。
 	// E26：按 proj 参数分派签到/商店投影，避免客户端拿章节投影解析失败而长转圈。
 	mux.HandleFunc("/player/partial", func(w http.ResponseWriter, r *http.Request) {
+		// partial 响应与写操作一样携带全局修订号：客户端请求头 Nonce 是它当前已见修订号，
+		// 服务端必须回一个更大的 #4（并置 #5 IsSync=1），否则商店等投影会被客户端判定过期并反复重拉。
+		nonce, err := purchaseNonce(r)
+		if err != nil {
+			http.Error(w, "invalid partial nonce", http.StatusBadRequest)
+			return
+		}
+		writePartial := func(body []byte) {
+			if len(body) == 0 {
+				writeProto(w, body)
+				return
+			}
+			s.mu.Lock()
+			if nonce > s.rev {
+				s.rev = nonce
+			}
+			stamped := stampDeltaWithRev(body, s.nextRevLocked())
+			s.mu.Unlock()
+			writeProto(w, stamped)
+		}
 		for _, proj := range r.URL.Query()["proj"] {
 			switch proj {
 			case "mailbox":
@@ -590,7 +617,7 @@ func (s *Server) Handler() http.Handler {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
 				}
-				writeProto(w, body)
+				writePartial(body)
 				return
 			case "sign_ins":
 				s.mu.Lock()
@@ -606,24 +633,26 @@ func (s *Server) Handler() http.Handler {
 						http.Error(w, err.Error(), http.StatusInternalServerError)
 						return
 					}
-					writeProto(w, body)
+					writePartial(body)
 					return
 				}
 				s.mu.Unlock()
+				var body []byte
 				if s.isSignedIn() && len(s.partialSignInAfterBody) > 0 {
-					writeProto(w, s.partialSignInAfterBody)
+					body = s.partialSignInAfterBody
 				} else if len(s.partialSignInBody) > 0 {
-					writeProto(w, s.partialSignInBody)
+					body = s.partialSignInBody
 				} else {
-					writeProto(w, s.partialAfterGacha2Body)
+					body = s.partialAfterGacha2Body
 				}
+				writePartial(body)
 				return
 			case "shops":
 				if len(s.partialShopsBody) > 0 {
 					s.mu.Lock()
 					body := s.shopsBodyLocked()
 					s.mu.Unlock()
-					writeProto(w, body)
+					writePartial(body)
 					return
 				}
 			}
@@ -651,7 +680,7 @@ func (s *Server) Handler() http.Handler {
 		if len(ids) > 0 {
 			body, _ = projectCampaignClears(body, ids...)
 		}
-		writeProto(w, projectDailyCampaign(projectClaimedStars(body, login), login))
+		writePartial(projectDailyCampaign(projectClaimedStars(body, login), login))
 	})
 	// 蜜室礼物使用与胶片播放（E25）：按实际香水数量更新当前模块 3/22，不合入旧回放模块。
 	mux.HandleFunc("/player/character/", func(w http.ResponseWriter, r *http.Request) {
@@ -1297,6 +1326,11 @@ func (s *Server) emptyDelta() []byte {
 
 // stampDelta 把回放响应尾部的 #4/#5 换成新的修订号，其余字段原样保留（E27）。
 func (s *Server) stampDelta(body []byte) []byte {
+	return stampDeltaWithRev(body, s.nextRev())
+}
+
+// stampDeltaWithRev 与 stampDelta 相同，但由调用方提供修订号，便于在持锁时一起推进 s.rev。
+func stampDeltaWithRev(body []byte, rev uint64) []byte {
 	fs, err := pbwire.Decode(body)
 	if err != nil {
 		return body
@@ -1313,7 +1347,7 @@ func (s *Server) stampDelta(body []byte) []byte {
 			out = pbwire.AppendBytes(out, f.Num, f.Data)
 		}
 	}
-	out = pbwire.AppendUvarint(out, 4, s.nextRev())
+	out = pbwire.AppendUvarint(out, 4, rev)
 	out = pbwire.AppendUvarint(out, 5, 1)
 	return out
 }

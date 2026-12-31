@@ -165,7 +165,25 @@ func (s *Server) upgradeArtifactLocked(tx *itemGrant, uid string, body []byte) (
 	if err1 != nil || err2 != nil || lv == 0 || lv != srcLv || exp != srcExp {
 		return http.StatusConflict, errors.New("artifact changed")
 	}
-	if lv+1 >= uint64(len(curve)) || exp >= curve[lv+1]-curve[lv] {
+	// 升级等级上限由突破阶段决定（ArtifactBreakThroughInfo.MaxLevel），
+	// 到上限后需先突破才能继续升级。
+	stage, serr := suitProgressValue(state, "BreakThroughLevel", 0)
+	if serr != nil {
+		return http.StatusConflict, fmt.Errorf("invalid artifact breakthrough stage: %w", serr)
+	}
+	rules, rerr := artifactProgression()
+	if rerr != nil {
+		return http.StatusInternalServerError, rerr
+	}
+	caps, cok := rules.caps[rarity]
+	if !cok || stage >= uint64(len(caps)) {
+		return http.StatusConflict, errors.New("unknown artifact breakthrough stage")
+	}
+	maxLv := uint64(len(curve) - 1)
+	if caps[stage].level < maxLv {
+		maxLv = caps[stage].level
+	}
+	if lv >= maxLv || exp >= curve[lv+1]-curve[lv] {
 		return http.StatusConflict, errors.New("artifact at maximum level")
 	}
 
@@ -225,7 +243,6 @@ func (s *Server) upgradeArtifactLocked(tx *itemGrant, uid string, body []byte) (
 		}
 	}
 
-	maxLv := uint64(len(curve) - 1)
 	total := curve[lv] + exp + gained
 	if total > curve[maxLv] {
 		total = curve[maxLv]

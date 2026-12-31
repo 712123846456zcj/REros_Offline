@@ -163,6 +163,11 @@ func (s *Server) configureOfflinePacks(path string) error {
 	if boxes != 70 {
 		return fmt.Errorf("incomplete resident pack page: %d boxes", boxes)
 	}
+	if len(local) > 0 {
+		if updated, changed := rewriteShopEntryTimes(local); changed {
+			local = updated
+		}
+	}
 	s.partialShopsBody = projected
 	s.localPackEntry = local
 	s.shopsVipBody = nil
@@ -201,5 +206,5 @@ func (s *Server) validPackBuy(shop, page, check string, count uint64, com shopCo
 		return true
 	}
 	return len(s.localPackEntry) > 0 && shop == localPackShop && shopContainsPage(s.partialShopsBody, shop, page) &&
-		check != "" && check == com.Check && count > 0 && count <= 100 && (com.Cost.ID == "diamond" || com.Cost.ID == "gem")
+		check != "" && check == com.Check && count > 0 && (com.Cost.ID == "diamond" || com.Cost.ID == "gem")
 }

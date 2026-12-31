@@ -218,13 +218,6 @@ func (s *Server) commitBattleSuitProgressionLocked(suitID, action string, body [
 		if current == suitRarityUR {
 			return nil, http.StatusConflict, errors.New("battle suit is already UR")
 		}
-		rank, err := suitProgressValue(state, "Rank", 0)
-		if err != nil || rank > suitMaxAwakenRank {
-			return nil, http.StatusInternalServerError, errors.New("invalid battle suit rank")
-		}
-		if current == suitRaritySSR && rank < suitMaxAwakenRank {
-			return nil, http.StatusConflict, errors.New("SSR battle suit must reach six stars before evolving to UR")
-		}
 		key, costs = "Rarity", rules.evolve[suitProgressionKey{id, current}]
 	}
 	if len(costs) == 0 {

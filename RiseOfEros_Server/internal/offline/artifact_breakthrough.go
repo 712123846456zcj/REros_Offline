@@ -242,13 +242,8 @@ func (s *Server) breakthroughArtifactLocked(tx *itemGrant, uid string, body []by
 	if !cap.canBreak || src != stage {
 		return http.StatusConflict, errors.New("artifact breakthrough stage changed or already maxed")
 	}
-	lv, err := suitProgressValue(state, "Level", 1)
-	if err != nil {
-		return http.StatusConflict, fmt.Errorf("invalid artifact level: %w", err)
-	}
-	if lv < cap.level {
-		return http.StatusConflict, fmt.Errorf("artifact must reach level %d before breakthrough", cap.level)
-	}
+	// 突破与升级相互独立：突破阶段只决定后续可升级到的等级上限
+	// （ArtifactBreakThroughInfo.MaxLevel），不要求神器先升到当前上限满级。
 	artifactID := protoStringField(state, 2)
 	if artifactID == "" {
 		return http.StatusConflict, errors.New("artifact item id missing")

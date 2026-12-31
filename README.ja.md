@@ -14,12 +14,12 @@ Rise of Eros の公式クライアントを自分の PC 上のサーバーにつ
 
 **Windows x64 PC 専用です。完全版パッケージは約 34 GB。スマホ版ではありません。本当にスマホ版ではありません。画面が小さくて操作しづらいので、作っていません。**
 
-- [GitHub Releases v0.1.0](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.0)：オリジナルクライアントを含まない軽量版。
-- [百度網盤（パスワード udv2）](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2)：`RiseOfEros_Offline_0.1.0_windows-x64_full.zip` が完全版（オリジナルクライアント同梱）、同じ場所の `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip` が**完全オフライン用パッチ**です。オフラインで遊ぶには必ず完全版のルートへ上書き適用してください。
+- [GitHub Releases v0.1.1](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.1)：サーバーのみのリリース記録とソース（完全なオフラインキャッシュとクライアントは含みません）。研究用途や自分で環境を用意する方向けです。
+- [百度網盤（パスワード udv2）](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2)：`RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip` が**完全オフラインパッチ**（約 4GB、`offline_cache` と `RiseOfEros_Server\data\offline_cdn` を内蔵）です。0.1.0 完全版パッケージをお持ちの場合は、パッケージのルートへ上書き展開して更新できます。新規の方は同じ場所にある本体パッケージ `RiseOfEros_Offline_0.1.0_windows-x64_full.zip`（オリジナルクライアント同梱）を先にダウンロードし、その後にこのパッチを上書きしてください。
 
-パッチの適用：ゲームとランチャーを閉じ、パッチ内のすべてのフォルダー/ファイルをパッケージのルートへ展開して同名ファイルを上書きします。初回の「ゲームを起動」時に、ランチャーが約 4.3 GB の `offline_cache` を `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros` へコピーしてからクライアントを起動します。コピー完了後はネット接続なしでも起動できます。`offline_cache` はパッケージのルートに残してください（ローカルキャッシュを消した場合に再び必要になります）。
+パッチの適用：ゲームとランチャーを閉じ、パッチ内のすべてのフォルダー/ファイルをパッケージのルートへ展開して同名ファイルを上書きします。このパッチには `offline_cache` が同梱されています。初回の「ゲームを起動」時に、ランチャーが約 4.3 GB の `offline_cache` を `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros` へコピーしてからクライアントを起動します。コピー完了後はネット接続なしでも起動できます。`offline_cache` はパッケージのルートに残してください（ローカルキャッシュを消した場合に再び必要になります）。
 
-1. 展開すると `RiseOfEros_client`、`RiseOfEros_Server`、ランチャーなどが得られます。英数字のパスに置いてください。軽量版を使う場合はオリジナルクライアントを用意してパッチを適用し、完全版を使う場合は上記のオフラインパッチを上書きします。
+1. 展開すると `RiseOfEros_client`、`RiseOfEros_Server`、ランチャーなどが得られます。英数字のパスに置いてください。古いパッケージを更新する場合は、full-patch 内のすべてのファイルをパッケージのルートへ上書きします。
 2. `RiseOfEros.OfflineLauncher.exe` を開いて、ローカルアカウントを作成するかログインします。
 3. 「ゲームを起動」を押すと、ローカルサーバーとクライアントをまとめて起動できます。ターミナルの操作は不要です。セーブを残すには、サーバーのデータディレクトリを保持してください。ランチャーの「サーバー停止」ボタンでローカルサーバーだけを終了できます。
 
@@ -33,7 +33,7 @@ Rise of Eros の公式クライアントを自分の PC 上のサーバーにつ
 
 問題がありましたら [Issues](https://github.com/712123846456zcj/REros_Offline/issues) でご報告ください。以下を添えてください：
 
-1. **バージョン**：配布ファイル名（例：`RiseOfEros_Offline_0.1.0-patch_windows-x64.zip`）と、オフラインパッチを適用済みかどうか。
+1. **バージョン**：配布ファイル名（例：`RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip`）と、完全オフラインパッチを適用済みかどうか。
 2. **問題**：どの画面/操作で起きたか、再現手順、スクリーンショット。
 3. **ログ**（できれば両方）：
 

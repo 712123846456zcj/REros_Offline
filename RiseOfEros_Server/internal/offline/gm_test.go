@@ -69,6 +69,44 @@ func TestGMGiveArtifactByName(t *testing.T) {
 	}
 }
 
+func TestGMGiveEquipmentUsesInstanceKindRegardlessOfNumericType(t *testing.T) {
+	s := gachaFixture(t)
+	h := s.GMHandler()
+	body := strings.NewReader(`{"id":"equip_armor_destory2set_T4_LGD","type":"2","count":1}`)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/give", body))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("gm give equipment status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	_, blocks, err := splitBlk2(s.loginBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, equipRaw, err := loginModule(blocks, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range gachaEntriesOf(equipRaw) {
+		state := gachaBytes(e.Data, 2)
+		if protoStringField(state, 2) == "equip_armor_destory2set_T4_LGD" && protoStringField(state, 4) == "Equipment" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("equipment instance not added to module 8")
+	}
+	inv, err := Inventory(s.loginBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range inv {
+		if it.ID == "equip_armor_destory2set_T4_LGD" {
+			t.Fatalf("equipment leaked into stackable inventory: %+v", it)
+		}
+	}
+}
+
 func TestGMMailArtifactByName(t *testing.T) {
 	s := gachaFixture(t)
 	h := s.GMHandler()
@@ -120,6 +158,27 @@ func TestGMMaxCountRules(t *testing.T) {
 	}
 	if gmMaterialMaxCount != 10_000_000 {
 		t.Fatalf("material max=%d want 10000000", gmMaterialMaxCount)
+	}
+}
+
+func TestGMPagePaginationLayout(t *testing.T) {
+	wants := []string{
+		"var PAGE=20;",
+		"#pager{display:grid;grid-template-columns:repeat(11,46px)",
+		".pg{width:46px;min-width:46px;height:30px;",
+		".pg.blank{visibility:hidden}",
+		".wrap{max-height:62vh;overflow:auto;",
+		"function pagerWindow(cur,n)",
+		"if(box.children.length!==11)",
+		"if(n>7) start=Math.min(Math.max(1,cur-3),n-6);",
+	}
+	for _, want := range wants {
+		if !strings.Contains(gmPage, want) {
+			t.Fatalf("GM page missing pagination rule %q", want)
+		}
+	}
+	if strings.Contains(gmPage, "var PAGE=200;") || strings.Contains(gmPage, "pageList(") {
+		t.Fatal("GM page still contains old pagination")
 	}
 }
 

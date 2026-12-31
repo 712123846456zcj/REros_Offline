@@ -38,6 +38,26 @@ type erosGiftRule struct {
 type erosRules struct {
 	films map[string]erosFilmRule
 	gifts map[string]map[string]erosGiftRule
+	// suitCharacters 是战装 id → 蜜室人物 key 的真值表（来自 eros_unlocks 表）。
+	// 不能靠 suit_ 前缀推导：suit_SFox_1 → character_SweetieFox 与前缀得到的
+	// character_SFox 不一致，导致 Sweetie Fox 蜜室人物永远不解锁。
+	suitCharacters map[string]string
+}
+
+// defaultErosLevel 按胶片类型给出蜜室人物目标等级。BattleSuitErosUnlock
+// 表只覆盖部分战装（127 个蜜室战装里仅 42 个有跳级行），缺失时按全表
+// 一致的对应关系：雕像→2、回忆→3、姿势→4。
+func defaultErosLevel(itemType string) uint64 {
+	switch itemType {
+	case "ErosStatue":
+		return 2
+	case "ErosMemory":
+		return 3
+	case "ErosPosture":
+		return 4
+	default:
+		return 0
+	}
 }
 
 func loadErosRules() (*erosRules, error) {
@@ -49,7 +69,11 @@ func loadErosRules() (*erosRules, error) {
 		defer file.Close()
 		return parseCSVMap(file)
 	}
-	out := &erosRules{films: make(map[string]erosFilmRule), gifts: make(map[string]map[string]erosGiftRule)}
+	out := &erosRules{
+		films:          make(map[string]erosFilmRule),
+		gifts:          make(map[string]map[string]erosGiftRule),
+		suitCharacters: make(map[string]string),
+	}
 
 	levelBySuitFilm := make(map[string]uint64)
 	levelRows, err := read("battle_suit_eros_unlocks")
@@ -84,10 +108,21 @@ func loadErosRules() (*erosRules, error) {
 		if _, exists := out.films[filmID]; exists {
 			return nil, fmt.Errorf("duplicate Eros film %q", filmID)
 		}
+		level := levelBySuitFilm[suitID+"\x00"+filmID]
+		if level == 0 {
+			level = defaultErosLevel(itemType)
+		}
+		if level == 0 {
+			return nil, fmt.Errorf("invalid Eros item type %q for film %q", itemType, filmID)
+		}
 		rule := erosFilmRule{
 			filmID: filmID, itemType: itemType, characterID: characterID,
-			suitID: suitID, expRequired: threshold, erosLevel: levelBySuitFilm[suitID+"\x00"+filmID],
+			suitID: suitID, expRequired: threshold, erosLevel: level,
 		}
+		if existing, ok := out.suitCharacters[suitID]; ok && existing != characterID {
+			return nil, fmt.Errorf("conflicting Eros character for suit %q: %q vs %q", suitID, existing, characterID)
+		}
+		out.suitCharacters[suitID] = characterID
 		out.films[filmID] = rule
 	}
 
@@ -301,7 +336,7 @@ func updateErosFilm(module []byte, characterID string, rule erosFilmRule, gained
 	charFields[filmIndex].Data, _ = pbwire.ReplaceBytes(charFields[filmIndex].Data, 2, updatedFilm)
 	updatedCharacter := encodeFields(charFields)
 	newLevel := currentLevel
-	if rule.erosLevel > 0 && newExp >= rule.expRequired && rule.erosLevel > currentLevel {
+	if rule.erosLevel > 0 && newExp >= rule.expRequired {
 		updatedCharacter, _ = setVarintField(updatedCharacter, 4, rule.erosLevel)
 		newLevel = rule.erosLevel
 	}
@@ -410,7 +445,7 @@ func (s *Server) handleErosUnlock(w http.ResponseWriter, r *http.Request, path s
 		writeErr(w, err)
 		return
 	}
-	if !ownedSuitCharacters(blocks)[characterID] {
+	if !ownedSuitCharacters(blocks, s.suitCharacterTable())[characterID] {
 		w.WriteHeader(http.StatusConflict)
 		writeJSONObj(w, map[string]any{"ok": false, "error": "required battle suit is not owned"})
 		return

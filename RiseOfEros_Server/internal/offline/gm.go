@@ -266,7 +266,7 @@ func (s *Server) gmGive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if found && req.Count > 0 {
-		if kind := gmInstanceKind(row.Kind); kind != "" && (req.Type == "" || strings.EqualFold(req.Type, kind) || strings.EqualFold(req.Type, row.Kind)) {
+		if kind := gmInstanceKind(row.Kind); kind != "" {
 			tx, err := newItemGrant(s, s.loginBody, uint64(time.Now().Unix()))
 			if err == nil {
 				err = tx.grant(shopItem{ID: row.ID, Kind: kind, Count: uint64(req.Count)})
@@ -599,11 +599,12 @@ const gmPage = `<!doctype html>
   .att{display:inline-block;background:var(--chip);border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:12px;margin-right:6px}
   .toast{position:fixed;right:22px;bottom:22px;background:#3d2e22;color:#fff6e6;padding:10px 16px;border-radius:10px;font-size:13px;opacity:0;transition:.2s;pointer-events:none;z-index:9}
   .toast.on{opacity:1}
-  .pg{min-width:46px;height:30px;padding:0 6px;text-align:center;font-variant-numeric:tabular-nums;background:#fdf6ea;border:1px solid var(--line);border-radius:8px;font-size:13px}
+  #pager{display:grid;grid-template-columns:repeat(11,46px);grid-auto-rows:30px;column-gap:6px;row-gap:6px;justify-content:start;align-items:center;min-height:30px}
+  .pg{width:46px;min-width:46px;height:30px;padding:0 4px;text-align:center;font-variant-numeric:tabular-nums;background:#fdf6ea;border:1px solid var(--line);border-radius:8px;font-size:13px}
   .pg:hover:not(:disabled){border-color:var(--accent2)}
   .pg.on{background:var(--accent);border-color:var(--accent);color:#fff8ef}
   .pg:disabled{opacity:.35;cursor:default}
-  .pg.dots{display:inline-flex;align-items:center;justify-content:center;border:none;background:none;min-width:22px;cursor:default;color:var(--muted)}
+  .pg.blank{visibility:hidden}
 </style>
 </head>
 <body>
@@ -628,7 +629,7 @@ const gmPage = `<!doctype html>
       </div>
       <div class="chips" id="kinds"></div>
       <div class="wrap"><table id="items"><thead><tr><th>id</th><th>类型</th><th>type</th><th>稀有</th><th>名称</th><th style="width:82px">数量</th><th style="width:70px"></th></tr></thead><tbody></tbody></table></div>
-      <div class="row" id="pager" style="margin-top:10px"></div>
+      <div id="pager" style="margin-top:10px"></div>
     </section>
     <section>
       <h2>直接发放（表里没有的 id 也能填）</h2>
@@ -709,7 +710,7 @@ const gmPage = `<!doctype html>
 <script>
 var all=[],page=1,curKind='',attach=[];
 var KIND_ZH={item:'道具',equip:'装备',suit:'服装',artifact:'神器',character:'角色'};
-var PAGE=200;
+var PAGE=20;
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]})}
 function toast(msg){var t=document.getElementById('toast');t.textContent=msg;t.classList.add('on');clearTimeout(window.__tt);window.__tt=setTimeout(function(){t.classList.remove('on')},2400)}
 function tab(name,btn){
@@ -737,32 +738,41 @@ async function loadKinds(){
 function paintChips(){
   document.querySelectorAll('#kinds .chip').forEach(function(c){c.classList.toggle('on',(c.dataset.kind||'')===curKind)});
 }
-function pageList(cur,n){
-  if(n<=7){var a=[];for(var i=1;i<=n;i++)a.push(i);return a}
-  var s={}; s[1]=1; s[2]=1; s[3]=1; s[n-2]=1; s[n-1]=1; s[n]=1;
-  if(cur>=1&&cur<=n)s[cur]=1;
-  if(cur-1>=1)s[cur-1]=1; if(cur+1<=n)s[cur+1]=1;
-  var ks=Object.keys(s).map(Number).sort(function(a,b){return a-b});
+// 7 个数字槽固定不变：少于 7 页时多余槽位留空隐藏；超过 7 页时以当前页为中心
+// 显示连续 7 页，始终渲染 11 个固定尺寸按钮（首页/上一页/7 数字/下一页/末页），
+// 页码变化不会改变按钮数量、宽度或位置。
+function pagerWindow(cur,n){
+  var count=Math.min(n,7), start=1;
+  if(n>7) start=Math.min(Math.max(1,cur-3),n-6);
   var out=[];
-  for(var i=0;i<ks.length;i++){ if(i&&ks[i]-ks[i-1]>1)out.push('…'); out.push(ks[i]); }
+  for(var i=0;i<7;i++) out.push(i<count?start+i:0);
   return out;
 }
 function paintPager(n){
-  var box=document.getElementById('pager'); box.innerHTML='';
-  if(n<=1)return;
-  function btn(txt,p,dis,on){
-    var b=document.createElement('button');
-    b.className='pg'+(on?' on':''); b.textContent=txt;
-    if(dis)b.disabled=true; else b.onclick=function(){goPage(p)};
-    box.appendChild(b);
+  var box=document.getElementById('pager');
+  if(box.children.length!==11){
+    box.innerHTML='';
+    for(var i=0;i<11;i++){
+      var b=document.createElement('button'); b.className='pg'; b.type='button';
+      box.appendChild(b);
+    }
   }
-  btn('上',page-1,page<=1,false);
-  var it=pageList(page,n);
-  for(var i=0;i<it.length;i++){
-    if(it[i]==='…'){var sp=document.createElement('span');sp.className='pg dots';sp.textContent='…';box.appendChild(sp);}
-    else btn(String(it[i]),it[i],false,it[i]===page);
+  var bs=box.children;
+  function set(i,txt,p,dis,on,blank){
+    var b=bs[i];
+    b.className='pg'+(on?' on':'')+(blank?' blank':'');
+    b.textContent=txt; b.disabled=dis||blank;
+    b.onclick=(dis||blank)?null:function(){goPage(p)};
   }
-  btn('下',page+1,page>=n,false);
+  set(0,'«',1,page<=1,false,false);
+  set(1,'‹',page-1,page<=1,false,false);
+  var win=pagerWindow(page,n);
+  for(var i=0;i<7;i++){
+    if(!win[i]) set(2+i,'',0,true,false,true);
+    else set(2+i,String(win[i]),win[i],false,win[i]===page,false);
+  }
+  set(9,'›',page+1,page>=n,false,false);
+  set(10,'»',n,page>=n,false,false);
 }
 function goPage(p){
   var n=Math.max(1,Math.ceil(all.length/PAGE));

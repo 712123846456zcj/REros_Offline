@@ -142,14 +142,6 @@ func TestArtifactBreakthroughRejectsInvalidRequests(t *testing.T) {
 		want     int
 	}{
 		{
-			name:  "level below cap",
-			level: "24",
-			payments: func(_, duplicate string) [][]byte {
-				return [][]byte{breakthroughPayment("artifact_Uni_SSR_1", "Artifact", 1, duplicate)}
-			},
-			want: 409,
-		},
-		{
 			name:  "stale source stage",
 			level: "25",
 			src:   1,
@@ -272,5 +264,44 @@ func TestArtifactBreakthroughBatchConsumesTwoDuplicates(t *testing.T) {
 	}
 	if spent := goldBefore - itemCountOf(t, s.loginBody, "gold"); spent != 6000 {
 		t.Fatalf("gold spent = %d, want 6000", spent)
+	}
+}
+
+func TestArtifactBreakthroughIgnoresCurrentLevel(t *testing.T) {
+	s := seedBreakthroughFixture(t)
+	target, duplicate := pickBreakthroughPair(t, s)
+	// 实测反馈：突破与升级互相独立，突破阶段只决定升级等级上限，
+	// 1 级神器带同名复制品也应能直接突破。
+	artifactSetCustom(t, s, target, map[string]string{"Level": "1", "Exp": "0", "BreakThroughLevel": "0"})
+	req := pbwire.AppendBytes(nil, 3, breakthroughPayment("artifact_Uni_SSR_1", "Artifact", 1, duplicate))
+	tx, err := newItemGrant(s, s.loginBody, 1798650000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, err := s.breakthroughArtifactLocked(tx, target, req); err != nil || status != 200 {
+		t.Fatalf("breakthroughArtifactLocked = %d, %v", status, err)
+	}
+	if _, status, err := tx.commit(1798650001); err != nil || status != 200 {
+		t.Fatalf("commit = %d, %v", status, err)
+	}
+	after := artifactEntries(s.loginBody)
+	if _, exists := after[duplicate]; exists {
+		t.Fatalf("duplicate %s still exists", duplicate)
+	}
+	state := after[target]
+	if state == nil {
+		t.Fatal("target missing after breakthrough")
+	}
+	stage, _ := suitProgressValue(state, "BreakThroughLevel", 0)
+	lv, _ := suitProgressValue(state, "Level", 1)
+	if stage != 1 || lv != 1 {
+		t.Fatalf("target = stage %d level %d, want stage 1 level 1", stage, lv)
+	}
+	rules, rerr := artifactProgression()
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if cap := rules.caps[2][stage]; cap.level != 28 {
+		t.Fatalf("ssr stage %d cap level = %d, want 28", stage, cap.level)
 	}
 }

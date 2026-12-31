@@ -14,12 +14,12 @@ Rise of Eros（慾神幻想）的免費開源社群離線專案。使用原版�
 
 **僅支援 Windows x64 PC。完整整合包約 34 GB。不是手機版，真的不是——手機螢幕太小，操作不方便，所以沒做。**
 
-- [GitHub Releases v0.1.0](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.0)：輕量發行包，不含原版客戶端，適合已自行準備客戶端檔案的玩家。
-- [百度網盤（提取碼 udv2）](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2)：`RiseOfEros_Offline_0.1.0_windows-x64_full.zip` 是完整整合包（已含原版客戶端）；同目錄的 `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip` 是**斷網離線補丁**，必須覆蓋安裝到整合包根目錄才能完全離線遊玩。
+- [GitHub Releases v0.1.1](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.1)：僅伺服器發行記錄與原始碼，不含完整離線快取和用戶端，適合研究與自行準備環境的玩家。
+- [百度網盤（提取碼 udv2）](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2)：`RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip` 是**全量離線補丁**（約 4 GB，內建 `offline_cache` 與 `RiseOfEros_Server\data\offline_cdn`）；已有 0.1.0 完整整合包的玩家解壓後覆蓋合併到整合包根目錄即可；新玩家請先下載同目錄的本體整合包 `RiseOfEros_Offline_0.1.0_windows-x64_full.zip`（已含原版用戶端），再覆蓋本補丁。
 
-離線補丁安裝：先關閉遊戲和啟動器，把補丁壓縮檔內所有資料夾/檔案解壓縮到整合包根目錄並覆蓋同名檔案。首次按「進入遊戲」時，啟動器會自動把約 4.3 GB 的 `offline_cache` 複製到 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros`，複製完成後再啟動客戶端；之後斷網也能進入遊戲。請保留整合包根目錄下的 `offline_cache`，清理快取後還會再次用到。
+全量離線補丁安裝：先關閉遊戲和啟動器，把補丁壓縮檔內所有資料夾/檔案解壓縮到整合包根目錄並覆蓋同名檔案。補丁已內建 `offline_cache`；首次按「進入遊戲」時，啟動器會自動把約 4.3 GB 的 `offline_cache` 複製到 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros`，複製完成後再啟動用戶端；之後斷網也能進入遊戲。請保留整合包根目錄下的 `offline_cache`，清理快取後還會再次用到。
 
-1. 解壓縮後可得到 `RiseOfEros_client`、`RiseOfEros_Server` 和啟動器等檔案，放在同一英文路徑下；如使用輕量包，請先補齊原版客戶端並套用補丁。完整包玩家請再覆蓋上述離線補丁。
+1. 解壓縮後可得到 `RiseOfEros_client`、`RiseOfEros_Server` 和啟動器等檔案，放在同一英文路徑下；從舊整合包更新時，把 full-patch 裡的全部內容覆蓋到整合包根目錄即可。
 2. 開啟 `RiseOfEros.OfflineLauncher.exe`，建立本機帳號或登入。
 3. 按「進入遊戲」，啟動器會一鍵啟動本機伺服器和客戶端，無須手動開啟終端機。保留伺服器資料目錄即可保留本機存檔。啟動器上的「停止服務」按鈕可單獨關閉本機伺服器。
 
@@ -33,7 +33,7 @@ Rise of Eros（慾神幻想）的免費開源社群離線專案。使用原版�
 
 遇到問題請在 [Issues](https://github.com/712123846456zcj/REros_Offline/issues) 回報，並附上以下資訊：
 
-1. **版本**：發行包檔名（如 `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip`）以及是否已覆蓋離線補丁。
+1. **版本**：發行包檔名（如 `RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip`）以及是否已覆蓋全量離線補丁。
 2. **問題**：發生在哪個頁面/哪個操作、重現步驟、截圖。
 3. **日誌**（盡量兩個都附上）：
 

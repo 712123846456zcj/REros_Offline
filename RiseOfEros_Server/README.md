@@ -5,7 +5,7 @@ Rise of Eros 社区离线服务端（纯 Go，标准库，无 CGO，单文件可
 ## 构建
 
 ```bash
-go build -trimpath -ldflags "-s -w -X main.version=0.1.0-dev" -o bin/riseofeseros ./cmd/riseofeseros
+go build -trimpath -ldflags "-s -w -X main.version=0.1.1-dev" -o bin/riseofeseros ./cmd/riseofeseros
 ```
 
 或在仓库根目录：
@@ -55,7 +55,7 @@ powershell -NoProfile -File .\RiseOfEros_Server\scripts\build.ps1
 ## 发行版打包
 
 ```powershell
-powershell -NoProfile -File .\scripts\release.ps1 -Version 0.1.0
+powershell -NoProfile -File .\scripts\release.ps1 -Version 0.1.1
 ```
 
 产物：`dist\\riseofeseros_<版本>_windows_amd64.zip`（仅 Windows x64；压缩包内含：主程序 + `config.json` + `README.md`）。

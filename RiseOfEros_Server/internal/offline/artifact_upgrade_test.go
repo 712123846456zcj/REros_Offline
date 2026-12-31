@@ -1,6 +1,7 @@
 package offline
 
 import (
+	"net/http"
 	"strconv"
 	"testing"
 
@@ -188,5 +189,65 @@ func TestArtifactUpgradeRejectsStaleLevelAndMaterial(t *testing.T) {
 	}
 	if status, err := s.upgradeArtifactLocked(tx, target, req); status != 409 || err == nil {
 		t.Fatalf("stale level = %d, %v; want 409", status, err)
+	}
+}
+
+func TestArtifactUpgradeRespectsBreakthroughLevelCap(t *testing.T) {
+	s := gachaFixture(t)
+	seedTestArtifacts(t, s, []string{"artifact_Uni_SSR_1"})
+	entries := artifactEntries(s.loginBody)
+	var target string
+	for uid, state := range entries {
+		if protoStringField(state, 2) == "artifact_Uni_SSR_1" {
+			target = uid
+			break
+		}
+	}
+	if target == "" {
+		t.Fatal("fixture lacks SSR artifact")
+	}
+	// SSR 突破 0 阶段的升级上限为 25 级。
+	artifactSetCustom(t, s, target, map[string]string{"Level": "25", "Exp": "0", "BreakThroughLevel": "0"})
+	seedTx, err := newItemGrant(s, s.loginBody, 1798640010)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedTx.grant(shopItem{ID: "exp_artifact_2", Kind: "ArtifactExp", Count: 20}); err != nil {
+		t.Fatalf("grant exp_artifact_2: %v", err)
+	}
+	if err := seedTx.grant(shopItem{ID: "gold", Kind: "Gold", Count: 20000}); err != nil {
+		t.Fatalf("grant gold: %v", err)
+	}
+	if _, status, err := seedTx.commit(1798640011); err != nil || status != 200 {
+		t.Fatalf("seed commit = %d, %v", status, err)
+	}
+	pay := pbwire.AppendBytes(nil, 1, []byte("exp_artifact_2"))
+	pay = pbwire.AppendBytes(pay, 2, []byte("ArtifactExp"))
+	pay = pbwire.AppendUvarint(pay, 3, 20)
+	pay = pbwire.AppendBytes(pay, 4, []byte("exp_artifact_2"))
+	req := pbwire.AppendUvarint(nil, 2, 25)
+	req = pbwire.AppendBytes(req, 3, pay)
+
+	tx, err := newItemGrant(s, s.loginBody, 1798650010)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, err := s.upgradeArtifactLocked(tx, target, req); err == nil || status != http.StatusConflict {
+		t.Fatalf("stage0 upgrade = %d, %v; want 409 at level cap", status, err)
+	}
+	artifactSetCustom(t, s, target, map[string]string{"BreakThroughLevel": "1"})
+	tx, err = newItemGrant(s, s.loginBody, 1798650011)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, err := s.upgradeArtifactLocked(tx, target, req); err != nil || status != 200 {
+		t.Fatalf("stage1 upgrade = %d, %v; want 200", status, err)
+	}
+	if _, status, err := tx.commit(1798650012); err != nil || status != 200 {
+		t.Fatalf("commit = %d, %v", status, err)
+	}
+	lv, _ := suitProgressValue(artifactEntries(s.loginBody)[target], "Level", 1)
+	if lv <= 25 {
+		t.Fatalf("level after stage1 upgrade = %d, want > 25", lv)
 	}
 }

@@ -73,7 +73,7 @@ func TestStage103Progress(t *testing.T) {
 	for _, b := range [][]byte{nil, {0xff}, settlement(stage103ID, 0, true), settlement(stage103ID, 1, false), settlement("MainStageEasy0104", 1, true)} {
 		request(http.MethodPatch, patchPath, b)
 	}
-	if got := request(http.MethodGet, projectionPath, nil); !bytes.Equal(got, fixture) {
+	if got := request(http.MethodGet, projectionPath, nil); !bytes.Equal(projectionWithoutRevision(t, got), projectionWithoutRevision(t, fixture)) {
 		t.Fatal("old save or non-settlement changed the chapter projection")
 	}
 	valid := settlement(stage103ID, 1, true)
@@ -93,13 +93,13 @@ func TestStage103Progress(t *testing.T) {
 	clearedStory = pbwire.AppendUvarint(clearedStory, 2, 1)
 	clearedStory = pbwire.AppendUvarint(clearedStory, 4, 1)
 	// Hard 与 Easy 在夹具里共用同一份章节字节，通用化后两个难度投影同形。
-	if !bytes.Equal(lookup(group[1], 2)[0], lookup(group[0], 2)[0]) || !bytes.Equal(rows[0], clearedStory) || !bytes.Equal(mod[1], lookup(fixture, 2)[1]) || !bytes.Equal(lookup(ch, 4)[0], []byte{8, 9}) || stageProjectionVar(t, got, 4) != 100 {
+	if !bytes.Equal(lookup(group[1], 2)[0], lookup(group[0], 2)[0]) || !bytes.Equal(rows[0], clearedStory) || !bytes.Equal(mod[1], lookup(fixture, 2)[1]) || !bytes.Equal(lookup(ch, 4)[0], []byte{8, 9}) || stageProjectionVar(t, got, 4) <= 100 {
 		t.Fatal("unrelated stages, projections, threshold or revision changed")
 	}
 	assertStageProjection(t, ch, rows[1], 12)
 	request(http.MethodPatch, patchPath, valid)
 	s = newServer()
-	if next := request(http.MethodGet, projectionPath, nil); !bytes.Equal(next, got) || !bytes.Equal(projectClear103(next), got) {
+	if next := request(http.MethodGet, projectionPath, nil); !bytes.Equal(projectionWithoutRevision(t, next), projectionWithoutRevision(t, got)) || !bytes.Equal(projectionWithoutRevision(t, projectClear103(next)), projectionWithoutRevision(t, got)) {
 		t.Fatal("duplicate settlement or restart changed the projected total")
 	}
 	for query, want := range map[string]byte{"sign_ins": 1, "shops": 2} {
@@ -247,6 +247,30 @@ func TestLoginProjectsSavedCampaignWithoutRewritingSnapshot(t *testing.T) {
 			}
 		})
 	}
+}
+
+// projectionWithoutRevision 去掉 partial 响应顶层的修订号 #4 与同步标志 #5，便于比较投影内容。
+func projectionWithoutRevision(t *testing.T, body []byte) []byte {
+	t.Helper()
+	fs, err := pbwire.Decode(body)
+	if err != nil {
+		t.Fatalf("decode partial projection: %v", err)
+	}
+	var out []byte
+	for _, f := range fs {
+		if f.Num == 4 || f.Num == 5 {
+			continue
+		}
+		switch f.Wire {
+		case 0:
+			out = pbwire.AppendUvarint(out, f.Num, f.Var)
+		case 2:
+			out = pbwire.AppendBytes(out, f.Num, f.Data)
+		default:
+			t.Fatalf("unexpected partial field %d wire %d", f.Num, f.Wire)
+		}
+	}
+	return out
 }
 
 func assertStageProjection(t *testing.T, chapter, row []byte, want uint64) {

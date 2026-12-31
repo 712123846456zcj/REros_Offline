@@ -215,7 +215,7 @@ func (s *Server) shopsBodyLocked() []byte {
 		return s.shopsVipBody
 	}
 	s.shopsVipLevel = vip
-	s.shopsVipBody = applyShopVipCriteria(s.partialShopsBody, vip)
+	s.shopsVipBody = applyPermanentShopTimes(applyShopVipCriteria(s.partialShopsBody, vip))
 	return s.shopsVipBody
 }
 

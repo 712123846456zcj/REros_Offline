@@ -12,8 +12,8 @@ assignees: ''
 
 ## 版本信息
 
-- 发行包文件名（如 `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip`）：
-- 是否已覆盖离线补丁（是/否）：
+- 发行包文件名（如 `RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip`）：
+- 是否已覆盖全量离线补丁（是/否）：
 - 这次之前能否正常进入游戏：
 - 启动方式（启动器「进入游戏」/ 手动运行服务端/客户端）：
 

@@ -104,12 +104,6 @@ func TestBattleSuitEvolveRoute(t *testing.T) {
 	giveSuitProgressionFixtures(t, s, gachaCost{"evolve_key_SSR", "BattleSuitEvolve", 3}, gachaCost{"evolve_defense_SSR_1", "BattleSuitEvolve", 11}, gachaCost{"evolve_defense_SSR_0", "BattleSuitEvolve", 19})
 	before := bytes.Clone(s.loginBody)
 	suitProgressionRequest(t, s, "evolve", nil, http.StatusConflict)
-	if !bytes.Equal(before, s.loginBody) {
-		t.Fatal("rank rejection spent materials")
-	}
-	suitSetCustom(t, s, awakeTestSuit, map[string]string{"Rank": "6"})
-	before = bytes.Clone(s.loginBody)
-	suitProgressionRequest(t, s, "evolve", nil, http.StatusConflict)
 	suitProgressionRequest(t, s, "evolve", []byte{0x08, 0x02}, http.StatusBadRequest)
 	if !bytes.Equal(before, s.loginBody) {
 		t.Fatal("inventory or malformed request rejection spent materials")

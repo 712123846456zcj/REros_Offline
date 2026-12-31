@@ -14,12 +14,12 @@ Rise of Eros 원본 클라이언트를 내 PC의 서버에 연결해 플레이�
 
 **Windows x64 PC 전용입니다. 전체 통합 패키지는 약 34 GB입니다. 모바일판이 아닙니다. 정말 아닙니다. 휴대폰 화면은 작아서 조작하기 불편하니 만들지 않았습니다.**
 
-- [GitHub Releases v0.1.0](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.0): 원본 클라이언트가 없는 경량 배포판.
-- [바이두 클라우드 (암호 udv2)](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2): `RiseOfEros_Offline_0.1.0_windows-x64_full.zip`은 전체 통합 패키지(원본 클라이언트 포함)이며, 같은 위치의 `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip`은 **완전 오프라인 패치**입니다. 오프라인으로 플레이하려면 반드시 통합 패키지 루트에 덮어서 적용하세요.
+- [GitHub Releases v0.1.1](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.1): 서버 전용 릴리스 기록 및 소스(전체 오프라인 캐시와 클라이언트는 포함하지 않음). 연구용 또는 직접 환경을 준비하는 사용자용.
+- [바이두 클라우드 (암호 udv2)](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2): `RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip`은 **전체 오프라인 패치**(약 4GB, `offline_cache`와 `RiseOfEros_Server\data\offline_cdn` 포함)입니다. 0.1.0 전체 통합 패키지가 있다면 루트에 덮어서 업데이트하세요. 신규 사용자는 같은 위치의 본체 패키지 `RiseOfEros_Offline_0.1.0_windows-x64_full.zip`(원본 클라이언트 포함)을 먼저 받은 뒤 이 패치를 덮어 적용하세요.
 
-패치 적용: 게임과 런처를 종료한 뒤 패치 안의 모든 폴더/파일을 통합 패키지 루트에 풀고 같은 이름의 파일을 덮어씁니다. 처음 「게임 시작」을 누르면 런처가 약 4.3 GB의 `offline_cache`를 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros`로 복사한 뒤 클라이언트를 실행합니다. 복사가 끝나면 인터넷 없이도 실행됩니다. `offline_cache`는 패키지 루트에 보관하세요(로컬 캐시를 지우면 다시 필요합니다).
+패치 적용: 게임과 런처를 종료한 뒤 패치 안의 모든 폴더/파일을 통합 패키지 루트에 풀고 같은 이름의 파일을 덮어씁니다. 이 패치에는 `offline_cache`가 포함되어 있습니다. 처음 「게임 시작」을 누르면 런처가 약 4.3 GB의 `offline_cache`를 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros`로 복사한 뒤 클라이언트를 실행합니다. 복사가 끝나면 인터넷 없이도 실행됩니다. `offline_cache`는 패키지 루트에 보관하세요(로컬 캐시를 지우면 다시 필요합니다).
 
-1. 압축을 풀면 `RiseOfEros_client`, `RiseOfEros_Server`, 런처 등이 나옵니다. 영문 경로의 같은 폴더에 두세요. 경량 배포판은 원본 클라이언트와 패치를 준비하고, 전체 패키지는 위 오프라인 패치를 덮어 적용하세요.
+1. 압축을 풀면 `RiseOfEros_client`, `RiseOfEros_Server`, 런처 등이 나옵니다. 영문 경로의 같은 폴더에 두세요. 이전 패키지를 업데이트할 때는 full-patch 안의 모든 파일을 패키지 루트에 덮어 적용하세요.
 2. `RiseOfEros.OfflineLauncher.exe`를 열고 로컬 계정을 만들거나 로그인하세요.
 3. 「게임 시작」을 누르면 로컬 서버와 클라이언트가 함께 실행됩니다. 터미널을 열 필요 없이, 서버 데이터 디렉터리를 보관하면 로컬 저장 데이터도 유지됩니다. 런처의 「서버 중지」 버튼으로 로컬 서버만 종료할 수 있습니다.
 
@@ -33,7 +33,7 @@ Rise of Eros 원본 클라이언트를 내 PC의 서버에 연결해 플레이�
 
 문제가 있으면 [Issues](https://github.com/712123846456zcj/REros_Offline/issues)에 아래 내용을 함께 남겨 주세요:
 
-1. **버전**: 배포 파일 이름(예: `RiseOfEros_Offline_0.1.0-patch_windows-x64.zip`)과 오프라인 패치 적용 여부.
+1. **버전**: 배포 파일 이름(예: `RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip`)과 전체 오프라인 패치 적용 여부.
 2. **문제**: 어느 화면/동작에서 발생했는지, 재현 단계, 스크린샷.
 3. **로그** (가능하면 둘 다):
 

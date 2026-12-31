@@ -25,8 +25,18 @@ func erosCharacterKey(suitID string) string {
 	return ""
 }
 
+// suitCharacterTable 返回 eros_unlocks 表里的 suit_id → character_id 真值表。
+// 静态表未加载（如精简测试夹具）时返回 nil，退回 erosCharacterKey 前缀推导。
+func (s *Server) suitCharacterTable() map[string]string {
+	if s == nil || s.eros == nil {
+		return nil
+	}
+	return s.eros.suitCharacters
+}
+
 // ownedSuitCharacters 收集战装模块（5）里已拥有战装对应的人物 key 集合。
-func ownedSuitCharacters(blocks []pbwire.Field) map[string]bool {
+// 优先用 table 的显式映射（suit_SFox_1 → character_SweetieFox），查不到再回退前缀推导。
+func ownedSuitCharacters(blocks []pbwire.Field, table map[string]string) map[string]bool {
 	out := map[string]bool{}
 	idx, _, suits, err := loginModule(blocks, 5)
 	if err != nil || idx < 0 {
@@ -44,7 +54,12 @@ func ownedSuitCharacters(blocks []pbwire.Field) map[string]bool {
 		if len(state) == 0 {
 			continue
 		}
-		if key := erosCharacterKey(protoStringField(state, 2)); key != "" {
+		suitID := protoStringField(state, 2)
+		key := table[suitID]
+		if key == "" {
+			key = erosCharacterKey(suitID)
+		}
+		if key != "" {
 			out[key] = true
 		}
 	}
@@ -95,7 +110,7 @@ func (s *Server) syncErosUnlocks(login []byte) ([]byte, bool, error) {
 		return login, false, nil // 快照里没有蜜室模块：保持原样
 	}
 	ownedSuits := ownedBattleSuitIDs(blocks)
-	ownedCharacters := ownedSuitCharacters(blocks)
+	ownedCharacters := ownedSuitCharacters(blocks, s.suitCharacterTable())
 	if len(ownedSuits) == 0 {
 		return login, false, nil
 	}
@@ -115,7 +130,8 @@ func (s *Server) syncErosUnlocks(login []byte) ([]byte, bool, error) {
 		if key == "" || len(char) == 0 {
 			continue
 		}
-		if level := stageVar(char, 4); level > maxLevel {
+		level := stageVar(char, 4)
+		if level > maxLevel {
 			maxLevel = level
 		}
 		charFields, err := pbwire.Decode(char)
@@ -138,6 +154,7 @@ func (s *Server) syncErosUnlocks(login []byte) ([]byte, bool, error) {
 		// 只有本服加载了蜜室静态表时才清理胶片前置条件。测试夹具和
 		// 缺表的兼容路径仍只同步人物解锁位。
 		if s.eros != nil {
+			var unlockedFilmLevel uint64
 			for j, filmEntry := range charFields {
 				if filmEntry.Num != 2 || filmEntry.Wire != 2 {
 					continue
@@ -148,6 +165,9 @@ func (s *Server) syncErosUnlocks(login []byte) ([]byte, bool, error) {
 					continue
 				}
 				film := gachaBytes(filmEntry.Data, 2)
+				if stageVar(film, 3) == 1 && rule.erosLevel > unlockedFilmLevel {
+					unlockedFilmLevel = rule.erosLevel
+				}
 				film, available := setVarintField(film, 4, 1)
 				updatedFilm, cleared, err := clearErosFilmMeta(film)
 				if err != nil {
@@ -158,6 +178,24 @@ func (s *Server) syncErosUnlocks(login []byte) ([]byte, bool, error) {
 				}
 				charFields[j].Data, _ = pbwire.ReplaceBytes(filmEntry.Data, 2, updatedFilm)
 				charChanged = true
+			}
+			// 旧档或缺失等级表行的战装（如 suit_SFox_1）已经解锁了胶片，
+			// 但人物 #4 等级停在初始 1：登录时按已解锁胶片补到最高目标等级。
+			// 只补 level==1 的档，避免把按低阶胶片设置的 2/3 级再次抬高。
+			if unlockedFilmLevel > 0 && level <= 1 {
+				updatedCharacter := encodeFields(charFields)
+				if unlockedFilmLevel > level {
+					if updatedCharacter, ok := setVarintField(updatedCharacter, 4, unlockedFilmLevel); ok {
+						charFields, err = pbwire.Decode(updatedCharacter)
+						if err != nil {
+							return login, false, err
+						}
+						charChanged = true
+						if unlockedFilmLevel > maxLevel {
+							maxLevel = unlockedFilmLevel
+						}
+					}
+				}
 			}
 		}
 		if !charChanged {

@@ -215,7 +215,7 @@ func TestResidentPackBoxesLeaveResourceShopUnchanged(t *testing.T) {
 	login := dailyCall(t, s, "POST", "/login", nil, 200)
 	shop := dailyCall(t, s, "GET", "/player/partial?proj=shops", nil, 200)
 	resident := findShopPageBody(shop, "Page_PPack_ResidentGlobal")
-	if resident == nil || !bytes.Contains(login, s.localPackEntry) || !bytes.Contains(shop, s.localPackEntry) || !bytes.Equal(resourceBefore, findShopPageBody(shop, "Page_IAP")) || !bytes.Equal(findShopPageBody(base, "Page_Gem"), findShopPageBody(shop, "Page_Gem")) {
+	if resident == nil || !bytes.Contains(login, s.localPackEntry) || !bytes.Contains(shop, s.localPackEntry) || !bytes.Equal(shopPageWithoutTimes(t, resourceBefore), shopPageWithoutTimes(t, findShopPageBody(shop, "Page_IAP"))) || !bytes.Equal(shopPageWithoutTimes(t, findShopPageBody(base, "Page_Gem")), shopPageWithoutTimes(t, findShopPageBody(shop, "Page_Gem"))) {
 		t.Fatal("resident/resource shop projection")
 	}
 	voucherCosts := resourceVoucherCosts(base)
