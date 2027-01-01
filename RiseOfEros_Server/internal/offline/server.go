@@ -60,6 +60,7 @@ type Server struct {
 	equipmentSetIDs  map[string]bool                   // 合法套装 Id（equipment_set.csv）
 	divineBond       map[string]map[int]divineBondNode // 内置神绊节点、费用与前置条件
 	eros             *erosRules                        // 蜜室礼物、角色适配、胶片与解锁经验静态表
+	eventRewinds     *eventRewindRules                 // 往事回忆（Event Rewind）活动/章节/关卡与全清奖励静态表
 	erosPlayBody     []byte                            // POST /eros/play 官方完整 delta 模板（seq28）
 	rev              uint64                            // 合成/改写 delta 响应尾部的修订号（field4），必须高于客户端当前值
 
@@ -138,6 +139,13 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	if s.log != nil {
 		s.log.Info("Eros tables loaded", "films", len(s.eros.films), "characters", len(s.eros.gifts))
 	}
+	s.eventRewinds, err = loadEventRewindRules()
+	if err != nil {
+		return nil, fmt.Errorf("load event rewind table: %w", err)
+	}
+	if s.log != nil {
+		s.log.Info("event rewind tables loaded", "events", len(s.eventRewinds.events))
+	}
 	replay := filepath.Join(dataDir, "replay")
 	read := func(name string) []byte {
 		b, err := os.ReadFile(filepath.Join(replay, name))
@@ -193,6 +201,8 @@ func New(dataDir string, log *slog.Logger) (*Server, error) {
 	}
 	// 0.1.1：ECoin 退市，商店里 ECoin 计价的商品统一改为梦之晶（gem）购买。
 	s.partialShopsBody = convertEcoinShopSnapshot(s.partialShopsBody)
+	s.partialShopsBody = appendOutfitShopExtra(s.partialShopsBody)
+	s.partialShopsBody = appendEventRewindShopExtra(s.partialShopsBody)
 	s.signInBody = read("sign_in.proto")
 	s.storageBody = read("storage.proto")
 	s.timeBody = read("time.proto")
@@ -754,6 +764,8 @@ func (s *Server) Handler() http.Handler {
 		// root at the local plain-HTTP listener that serves offline_cache.
 		_, _ = w.Write([]byte("{\n    \"cdn_domain\": \"http://127.0.0.1:8080\"\n}\n"))
 	})
+	// 往事回忆（Event Rewind）：POST /event_rewinds/{eventId} 解锁并扣回忆沙漏；模块 38。
+	mux.HandleFunc("/event_rewinds/", s.handleEventRewind)
 	mux.HandleFunc("/player/artifact/{uid}/upgrade", s.progressHandler(s.upgradeArtifactLocked))
 	mux.HandleFunc("/player/artifact/{uid}/breakthrough", s.progressHandler(s.breakthroughArtifactLocked))
 	mux.HandleFunc("/player/artifact/{uid}/break_through", s.progressHandler(s.breakthroughArtifactLocked))

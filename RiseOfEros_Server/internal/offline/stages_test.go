@@ -541,3 +541,180 @@ func testBytesField(t *testing.T, b []byte, num int) []byte {
 	}
 	return nil
 }
+
+// TestRollStageDropsGuaranteesEquipment：装备掉落全落空时保底补 1 件；
+// 已经命中装备时不重复补；非装备关卡与补抽加权分布保持原语义。
+func TestRollStageDropsGuaranteesEquipment(t *testing.T) {
+	eq := func(id string, prob float32) stageDrop {
+		return stageDrop{Item: stageRewardItem{ID: id, Kind: "Equipment", Count: 1}, Prob: prob}
+	}
+	gold := stageDrop{Item: stageRewardItem{ID: "gold", Kind: "Gold", Count: 10}, Prob: 0}
+	rw := &stageReward{ID: "DailyStageEquipmentFire01", Drops: []stageDrop{
+		{Item: stageRewardItem{ID: "eqpt_a", Kind: "Equipment", Count: 1}, Prob: 0},
+		eq("eqpt_b", 0.25), eq("eqpt_c", 0.75), gold,
+	}}
+
+	// 前 4 次掷点（每条掉落一次）全 miss；第 5 次是保底加权抽（total=1.0，
+	// roll=0.5：先扣 eqpt_b 的 0.25 得 0.25，再扣 eqpt_c 的 0.75 得 -0.5 → eqpt_c）。
+	miss := func() float64 { return 0.9999 }
+	calls := 0
+	out := rollStageDrops(rw, func() float64 {
+		calls++
+		if calls <= 4 {
+			return miss()
+		}
+		return 0.5
+	})
+	if len(out) != 1 || out[0].ID != "eqpt_c" {
+		t.Fatalf("guaranteed equipment = %+v, want single eqpt_c", out)
+	}
+
+	// 全部条目都中时不补抽。
+	hits := &stageReward{ID: "AllHit", Drops: []stageDrop{
+		{Item: stageRewardItem{ID: "eqpt_a", Kind: "Equipment", Count: 1}, Prob: 1},
+		eq("eqpt_b", 0.25),
+	}}
+	if all := rollStageDrops(hits, func() float64 { return 0 }); len(all) != 2 {
+		t.Fatalf("all-hit drops=%d want 2", len(all))
+	}
+
+	// 非装备关卡不补。
+	plain := &stageReward{ID: "GoldStage", Drops: []stageDrop{gold}}
+	if got := rollStageDrops(plain, func() float64 { return 0.9999 }); len(got) != 0 {
+		t.Fatalf("non-equipment stage drops=%d want 0", len(got))
+	}
+
+	// 真实装备试炼表：全落空仍恰好补 1 件 Equipment。
+	s := stageFixtureServer(t)
+	real := s.stageRewards["DailyStageEquipmentFire01"]
+	if real == nil {
+		t.Fatal("DailyStageEquipmentFire01 missing from stage rewards")
+	}
+	got := rollStageDrops(real, func() float64 { return 0.9999 })
+	if len(got) != 1 || got[0].Kind != "Equipment" {
+		t.Fatalf("DailyStageEquipmentFire01 guaranteed drops=%+v want 1 equipment", got)
+	}
+}
+
+// stageGroupEquipmentRecords 从结算 delta 的 #1 奖励组里抽出装备实例记录（带 #6=1 的实例 popup）。
+// 返回这些记录携带的实例 state 与带奖励记录的组数。
+func stageGroupEquipmentRecords(t *testing.T, delta []byte) (states [][]byte, groups int) {
+	t.Helper()
+	for _, group := range stageProjectionChildren(t, delta, 1) {
+		inner := testBytesField(t, group, 4)
+		if inner == nil {
+			continue
+		}
+		groups++
+		for _, rec := range stageProjectionChildren(t, inner, 1) {
+			output := testBytesField(t, rec, 2)
+			if output == nil {
+				continue
+			}
+			state := testBytesField(t, output, 2)
+			if state == nil {
+				continue
+			}
+			if !strings.HasPrefix(protoStringField(state, 2), "eqpt_") {
+				continue
+			}
+			if protoStringField(state, 4) != "Equipment" || stageProjectionVar(t, state, 6) != 1 {
+				t.Fatalf("equipment record state missing popup marker: id=%q field4=%q field6=%d",
+					protoStringField(state, 2), protoStringField(state, 4), stageProjectionVar(t, state, 6))
+			}
+			states = append(states, state)
+		}
+	}
+	return states, groups
+}
+
+// TestStageClearHardShowsEquipmentRecords 困难主线（MainStageHard0101，掉落表含 60 条 T1 装备 + gold）：
+// 通关结算的 #1 奖励组里要出现装备实例记录（弹窗才能渲染装备），且模块 8 新增条目数与记录数一致。
+func TestStageClearHardShowsEquipmentRecords(t *testing.T) {
+	s := stageFixtureServer(t)
+	s.stageStars = map[string]int{stage102ID: stageClearStars, stage103ID: stageClearStars}
+	const id = "MainStageHard0101"
+	if s.stageRewards[id] == nil {
+		t.Fatalf("%s missing from stage reward table", id)
+	}
+	_, blocks, err := splitBlk2(s.loginBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, equipBefore, err := loginModule(blocks, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := len(gachaEntriesOf(equipBefore))
+
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPatch, "/stage/"+id, bytes.NewReader(stageSettlementBody(id))))
+	if w.Code != http.StatusOK || w.Body.Len() == 0 {
+		t.Fatalf("PATCH /stage/%s: status %d len %d", id, w.Code, w.Body.Len())
+	}
+	states, groups := stageGroupEquipmentRecords(t, w.Body.Bytes())
+	if groups < 2 {
+		t.Fatalf("hard stage settlement groups = %d, want first_time + drops (>=2)", groups)
+	}
+	if len(states) == 0 {
+		t.Fatal("hard stage settlement delta has no equipment instance record (client popup would hide equipment)")
+	}
+	_, blocks, err = splitBlk2(s.loginBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, equipAfter, err := loginModule(blocks, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(gachaEntriesOf(equipAfter)) - before; got != len(states) {
+		t.Fatalf("module 8 grew by %d entries, settlement records = %d", got, len(states))
+	}
+}
+
+// TestStageSkipHardShowsEquipmentRecords 困难主线扫荡（times=2）：每次至少 1 件装备，
+// 奖励组必须带这些装备实例记录，模块 8 同步增长同样数量。
+func TestStageSkipHardShowsEquipmentRecords(t *testing.T) {
+	s := stageFixtureServer(t)
+	const id = "MainStageHard0101"
+	s.stageStars = map[string]int{
+		stage102ID: stageClearStars, stage103ID: stageClearStars, id: stageClearStars,
+	}
+	_, blocks, err := splitBlk2(s.loginBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, equipBefore, err := loginModule(blocks, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := len(gachaEntriesOf(equipBefore))
+
+	body := pbwire.AppendBytes(nil, 1, []byte("Main"))
+	body = pbwire.AppendBytes(body, 3, []byte(stageEasyChapter1))
+	body = pbwire.AppendBytes(body, 4, []byte(id))
+	body = pbwire.AppendUvarint(body, 5, 2)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/stage_skip", bytes.NewReader(body)))
+	if w.Code != http.StatusOK || w.Body.Len() == 0 {
+		t.Fatalf("POST /stage_skip %s: status %d len %d", id, w.Code, w.Body.Len())
+	}
+	states, groups := stageGroupEquipmentRecords(t, w.Body.Bytes())
+	if groups < 1 {
+		t.Fatal("hard stage skip delta has no reward group")
+	}
+	if len(states) < 2 {
+		t.Fatalf("hard stage skip x2 equipment records = %d, want >= 2 (one guaranteed per sweep)", len(states))
+	}
+	_, blocks, err = splitBlk2(s.loginBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, equipAfter, err := loginModule(blocks, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(gachaEntriesOf(equipAfter)) - before; got != len(states) {
+		t.Fatalf("module 8 grew by %d entries, skip records = %d", got, len(states))
+	}
+}

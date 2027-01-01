@@ -14,8 +14,8 @@ A free, open-source community project that lets the original Rise of Eros client
 
 **Windows x64 PC only. The full bundle is about 34 GB. Not a mobile version. Really, not a mobile version—the screen is too small, so we didn't make one.**
 
-- [GitHub Releases v0.1.1](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.1): server-only release record and source, without the full offline cache or client files; for research and users preparing their own environment.
-- [Baidu Pan (code: udv2)](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2): `RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip` is the **full offline patch** (about 4 GB, with `offline_cache` and `RiseOfEros_Server\data\offline_cdn` built in). If you already have the 0.1.0 full bundle, extract it over the bundle root to update. New players should first download the base bundle `RiseOfEros_Offline_0.1.0_windows-x64_full.zip` (original client included) in the same folder, then overlay this patch.
+- [GitHub Releases v0.1.2](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.2): server-only release record and source, without the full offline cache or client files; for research and users preparing their own environment.
+- [Baidu Pan (code: udv2)](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2): `RiseOfEros_Offline_0.1.2_full-patch_windows-x64.zip` is the **full offline patch** (about 4 GB, with `offline_cache` and `RiseOfEros_Server\data\offline_cdn` built in). If you already have the 0.1.0 full bundle, extract it over the bundle root to update. New players should first download the base bundle `RiseOfEros_Offline_0.1.0_windows-x64_full.zip` (original client included) in the same folder, then overlay this patch.
 
 Apply the full offline patch by closing the game and launcher, then extracting every file/folder in the archive into the bundle root and overwriting existing files. The patch already includes `offline_cache`; on the first **Play** click, the launcher copies the roughly 4.3 GB cache into `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros` before starting the client. Keep `offline_cache` in the bundle root: if the local cache is cleared, it will be needed again.
 
@@ -33,7 +33,7 @@ Apply the full offline patch by closing the game and launcher, then extracting e
 
 Please report problems in [Issues](https://github.com/712123846456zcj/REros_Offline/issues) and include:
 
-1. **Version**: release file name (for example `RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip`) and whether the full-patch is applied.
+1. **Version**: release file name (for example `RiseOfEros_Offline_0.1.2_full-patch_windows-x64.zip`) and whether the full-patch is applied.
 2. **Problem**: which page or action, steps to reproduce, screenshots.
 3. **Logs** (attach both when possible):
 

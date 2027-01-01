@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/eros-offline/riseofeseros/internal/pbwire"
@@ -147,5 +148,88 @@ func TestDailyStaticRowsAndMaterials(t *testing.T) {
 	dailyCall(t, s, "PATCH", "/stage/DailyStageGoldFree01", dailyRequest("GoldFree", "DailyStageGoldFree01", 0), 500)
 	if !bytes.Equal(before, s.loginBody) || s.rev != rev {
 		t.Fatal("failed transaction mutated state")
+	}
+}
+
+// 装备试炼的掉落是实例类（Equipment）：结算组里必须有带实例状态的记录，
+// 否则客户端奖励弹窗拿不到能力展示装备掉落（模块 8 虽有入账但界面空白）。
+func TestDailyEquipmentDropsShowInstanceRecords(t *testing.T) {
+	s := stageFixtureServer(t)
+	const id = "DailyStageEquipmentFire01"
+	if s.stageRewards[id] == nil {
+		t.Skipf("login 奖励表缺少 %s", id)
+	}
+	before := len(gachaEntriesOf(gachaBytes(loginModuleBlock(s.loginBody, 8), 8)))
+	d := dailyCall(t, s, "PATCH", "/stage/"+id, dailyRequest("EquipmentFire", id, 0), 200)
+	groups := stageProjectionChildren(t, d, 1)
+	if len(groups) != 2 {
+		t.Fatalf("groups=%d want first_time+drops", len(groups))
+	}
+	equipRecords := 0
+	for gi, group := range groups {
+		records := stageProjectionChildren(t, gachaBytes(group, 4), 1)
+		if len(records) == 0 {
+			t.Fatalf("group %d has no reward records", gi)
+		}
+		for _, rec := range records {
+			out := gachaBytes(rec, 2)
+			if len(out) == 0 {
+				continue
+			}
+			state := gachaBytes(out, 2)
+			if !strings.HasPrefix(protoStringField(state, 2), "eqpt_") {
+				continue
+			}
+			equipRecords++
+			if stageProjectionVar(t, state, 6) != 1 {
+				t.Fatalf("equipment popup record missing #6=1: %x", state)
+			}
+			if protoStringField(state, 1) == "" {
+				t.Fatal("equipment record has empty instance uid")
+			}
+		}
+	}
+	if equipRecords == 0 {
+		t.Fatal("daily equipment result has no instance records")
+	}
+	if after := len(gachaEntriesOf(gachaBytes(loginModuleBlock(s.loginBody, 8), 8))); after-before != equipRecords {
+		t.Fatalf("module 8 entries %d -> %d, equipment records %d", before, after, equipRecords)
+	}
+}
+
+// 20 个日常章节各清一关：每章都必须返回带记录的结算组，且状态推进。
+func TestDailyAllChaptersClearGrantsRewards(t *testing.T) {
+	s := stageFixtureServer(t)
+	daily := gachaBytes(loginModuleBlock(s.loginBody, 16), 16)
+	chapters := stageProjectionChildren(t, daily, 1)
+	if len(chapters) != 20 {
+		t.Fatalf("daily chapters=%d want 20", len(chapters))
+	}
+	for _, ch := range chapters {
+		chapterID := protoStringField(ch, 1)
+		stageID := ""
+		for _, node := range stageProjectionChildren(t, ch, 3) {
+			if id := protoStringField(node, 1); s.stageRewards[id] != nil {
+				stageID = id
+				break
+			}
+		}
+		if stageID == "" {
+			t.Fatalf("%s has no reward-backed stage", chapterID)
+		}
+		rev := s.rev
+		d := dailyCall(t, s, "PATCH", "/stage/"+stageID, dailyRequest(chapterID, stageID, 0), 200)
+		groups := stageProjectionChildren(t, d, 1)
+		if len(groups) == 0 {
+			t.Fatalf("%s/%s returned no reward groups", chapterID, stageID)
+		}
+		for gi, group := range groups {
+			if len(stageProjectionChildren(t, gachaBytes(group, 4), 1)) == 0 {
+				t.Fatalf("%s/%s group %d has no records", chapterID, stageID, gi)
+			}
+		}
+		if s.rev <= rev {
+			t.Fatalf("%s/%s did not advance revision", chapterID, stageID)
+		}
 	}
 }

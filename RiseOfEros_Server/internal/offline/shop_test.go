@@ -21,7 +21,7 @@ func shopFixture(t *testing.T) *Server {
 	if err != nil {
 		t.Skipf("player_partial_shops.proto 缺失，跳过: %v", err)
 	}
-	s.partialShopsBody = b
+	s.partialShopsBody = appendOutfitShopExtra(b)
 	return s
 }
 
@@ -265,8 +265,19 @@ func TestShopOutfitBuyGrantsOutfit(t *testing.T) {
 		t.Fatal("Page_ShopOutfit missing")
 	}
 	coms := parseShopCommodities(page)
-	if len(coms) != 12 {
-		t.Fatalf("Page_ShopOutfit commodities = %d, want 12", len(coms))
+	if len(coms) != 13 {
+		t.Fatalf("Page_ShopOutfit commodities = %d, want 13 (12 captured + offline amano extra)", len(coms))
+	}
+	var extra *shopCommodity
+	for _, c := range coms {
+		if c.ID == outfitExtraCommodityID {
+			cc := c
+			extra = &cc
+		}
+	}
+	if extra == nil || extra.Cost.ID != "outfitcoin" || extra.Cost.Count != outfitExtraCost ||
+		extra.Reward.ID != outfitExtraItemID || extra.Reward.Kind != "Outfit" {
+		t.Fatalf("offline outfit commodity = %+v", extra)
 	}
 	var com *shopCommodity
 	for _, c := range coms {
@@ -319,6 +330,59 @@ func TestShopOutfitBuyGrantsOutfit(t *testing.T) {
 	}
 	if _, status, err := s.commitShopBuyLocked(req, 1766600000); err == nil || status != http.StatusConflict {
 		t.Fatalf("buy with insufficient outfitcoin status=%d err=%v, want 409", status, err)
+	}
+}
+
+// 离线补充的第 13 件外观 amano_1_outfit1（朱弦圣谕）可按 3 外观币购买，
+// 并写入外观实例模块 50；重复应用投影不会重复追加商品。
+func TestShopOutfitBuysOfflineAmanoExtra(t *testing.T) {
+	s := shopFixture(t)
+	if again := appendOutfitShopExtra(s.partialShopsBody); !bytes.Equal(again, s.partialShopsBody) {
+		t.Fatal("appendOutfitShopExtra is not idempotent")
+	}
+	page := findShopPageBody(s.partialShopsBody, "Page_ShopOutfit")
+	if page == nil {
+		t.Fatal("Page_ShopOutfit missing")
+	}
+	var extra *shopCommodity
+	for _, c := range parseShopCommodities(page) {
+		if c.ID == outfitExtraCommodityID {
+			cc := c
+			extra = &cc
+		}
+	}
+	if extra == nil {
+		t.Fatalf("%s missing", outfitExtraCommodityID)
+	}
+	if extra.Check != "Outfitamano_1_outfit11-Outfitcoinoutfitcoin3-1-1-0-0" {
+		t.Fatalf("check = %q", extra.Check)
+	}
+	login, _, err := GiveItem(s.loginBody, "outfitcoin", "Outfitcoin", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.loginBody = login
+	beforeCoin := itemCountOf(t, s.loginBody, "outfitcoin")
+	beforeOwned := itemCountOf(t, s.loginBody, outfitExtraItemID)
+	if beforeOwned != 0 {
+		t.Fatalf("fixture already owns %s", outfitExtraItemID)
+	}
+	req := shopBuyReq("ShopOutfit", "Page_ShopOutfit", extra.ID, extra.Check, 1)
+	delta, status, err := s.commitShopBuyLocked(req, 1766600000)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("buy extra outfit status=%d err=%v", status, err)
+	}
+	if got := itemCountOf(t, s.loginBody, "outfitcoin"); got != beforeCoin-outfitExtraCost {
+		t.Fatalf("outfitcoin = %d, want %d", got, beforeCoin-outfitExtraCost)
+	}
+	if got := itemCountOf(t, s.loginBody, outfitExtraItemID); got != 1 {
+		t.Fatalf("%s count = %d, want 1", outfitExtraItemID, got)
+	}
+	if outfit := loginModuleBlock(s.loginBody, outfitsModuleNumber); !bytes.Contains(outfit, []byte(outfitExtraItemID)) {
+		t.Fatalf("module %d missing %s instance", outfitsModuleNumber, outfitExtraItemID)
+	}
+	if len(gainItemRecords(t, delta)) == 0 {
+		t.Fatal("no GainItemEvent record for extra outfit")
 	}
 }
 

@@ -14,8 +14,8 @@ Rise of Eros（慾神幻想）— бесплатный открытый офла
 
 **Поддерживается только Windows x64 PC. Полный пакет — около 34 ГБ. Это не мобильная версия: экран телефона слишком мал для удобного управления.**
 
-- [GitHub Releases v0.1.1](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.1): только релизная запись сервера и исходники, без полного офлайн-кэша и клиента — для исследований и самостоятельной подготовки окружения.
-- [Baidu Netdisk (код udv2)](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2): `RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip` — **полный офлайн-патч** (около 4 ГБ, включает `offline_cache` и `RiseOfEros_Server\data\offline_cdn`). Если у вас уже есть полный пакет 0.1.0, распакуйте архив поверх корня пакета для обновления. Новичкам сначала скачайте базовый пакет `RiseOfEros_Offline_0.1.0_windows-x64_full.zip` (с оригинальным клиентом) в той же папке, затем наложите этот патч.
+- [GitHub Releases v0.1.2](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.2): только релизная запись сервера и исходники, без полного офлайн-кэша и клиента — для исследований и самостоятельной подготовки окружения.
+- [Baidu Netdisk (код udv2)](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2): `RiseOfEros_Offline_0.1.2_full-patch_windows-x64.zip` — **полный офлайн-патч** (около 4 ГБ, включает `offline_cache` и `RiseOfEros_Server\data\offline_cdn`). Если у вас уже есть полный пакет 0.1.0, распакуйте архив поверх корня пакета для обновления. Новичкам сначала скачайте базовый пакет `RiseOfEros_Offline_0.1.0_windows-x64_full.zip` (с оригинальным клиентом) в той же папке, затем наложите этот патч.
 
 Установка патча: закройте игру и лаунчер, распакуйте все файлы и папки архива в корень пакета с заменой файлов. Патч уже содержит `offline_cache`. При первом нажатии «Играть» лаунчер автоматически скопирует около 4,3 ГБ `offline_cache` в `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros` и затем запустит клиент; после этого можно играть без сети. Сохраняйте папку `offline_cache` в корне пакета — она понадобится после очистки кэша.
 
@@ -40,7 +40,7 @@ go build -trimpath -o bin/riseofeseros.exe ./cmd/riseofeseros
 
 При проблемах пишите в [Issues](https://github.com/712123846456zcj/REros_Offline/issues) и приложите:
 
-1. **Версию**: имя файла пакета (например, `RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip`) и был ли применён полный офлайн-патч.
+1. **Версию**: имя файла пакета (например, `RiseOfEros_Offline_0.1.2_full-patch_windows-x64.zip`) и был ли применён полный офлайн-патч.
 2. **Проблему**: на каком экране/действии, шаги воспроизведения, скриншот.
 3. **Логи** (по возможности оба):
 

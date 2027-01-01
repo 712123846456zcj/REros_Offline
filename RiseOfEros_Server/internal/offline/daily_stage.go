@@ -150,14 +150,31 @@ func (s *Server) commitDailyStageLocked(chapter, id string, skip bool, times, no
 	for i := uint64(0); i < times; i++ {
 		drops = append(drops, rollStageDrops(rw, mathrand.Float64)...)
 	}
-	// Combine identical drops for inventory writes (one GiveItem per stack,
-	// not one whole-login rewrite per item per sweep). Keep display groups apart.
+	// Combine identical stackable drops for inventory writes (one GiveItem per
+	// stack, not one whole-login rewrite per item per sweep). Display groups stay
+	// apart (first_time vs drops). Instance rewards (BattleSuit/Artifact/Equipment)
+	// are granted through the transaction so they land in modules 5/7/8, and the
+	// resulting gacha-style records join the same group as stage rewards; the
+	// client renders instance cards only from those records.
 	var grants []shopItem
 	index := make(map[[2]string]int)
 	var events []byte
 	for i, group := range [][]stageRewardItem{firstItems, drops} {
+		label := ""
+		if i == 0 {
+			label = "first_time"
+		}
+		var records [][]byte
 		for _, it := range group {
 			if it.Count == 0 {
+				continue
+			}
+			if isInstanceKind(it.Kind) {
+				before := len(txn.records)
+				if err := txn.grant(shopItem{ID: it.ID, Kind: it.Kind, Count: it.Count}); err != nil {
+					return nil, http.StatusInternalServerError, err
+				}
+				records = append(records, txn.records[before:]...)
 				continue
 			}
 			key := [2]string{it.ID, it.Kind}
@@ -171,13 +188,10 @@ func (s *Server) commitDailyStageLocked(chapter, id string, skip bool, times, no
 				return nil, http.StatusInternalServerError, errors.New("daily grant overflow")
 			}
 			grants[pos].Count += it.Count
+			records = append(records, stageRewardRecord(it))
 		}
-		if shown := stackableRewards(group); len(shown) > 0 {
-			label := ""
-			if i == 0 {
-				label = "first_time"
-			}
-			events = pbwire.AppendBytes(events, 1, stageRewardGroup(shown, label))
+		if len(records) > 0 {
+			events = pbwire.AppendBytes(events, 1, rewardRecordGroup(records, label))
 		}
 	}
 	for _, it := range grants {
@@ -185,8 +199,8 @@ func (s *Server) commitDailyStageLocked(chapter, id string, skip bool, times, no
 			return nil, http.StatusInternalServerError, err
 		}
 	}
-	// The generic grant popup is not a stage result: the client needs separate
-	// first_time and drop groups, and equipment is sent via the instance module.
+	// Stackable grants above appended generic popup records; those are not stage
+	// results, so drop them. Instance records were already copied into events.
 	txn.records = nil
 	delta, status, err := txn.commit(nonce)
 	if err != nil {

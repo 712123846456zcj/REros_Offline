@@ -411,9 +411,30 @@ func (s *Server) commitStageClearLocked(stageID string, reqID string, rng func()
 	}
 	dropItems := rollStageDrops(rw, rng)
 
-	login, instMods, _, err := s.grantStageItemsLocked(s.loginBody, append(append([]stageRewardItem{}, firstItems...), dropItems...), uint64(time.Now().Unix()))
-	if err != nil {
-		return nil, http.StatusInternalServerError, err
+	// 首通组与掉落组分两次发奖，各自持有的展示记录（含装备实例的 gachaRewardRecord）
+	// 才能原样进到对应的 #1 结算组里；否则客户端奖励弹窗只能看到堆叠类，装备掉落不展示。
+	now := uint64(time.Now().Unix())
+	login := s.loginBody
+	instMods := map[int]bool{}
+	var firstRecords, dropRecords [][]byte
+	for i, group := range [][]stageRewardItem{firstItems, dropItems} {
+		if len(group) == 0 {
+			continue
+		}
+		var records [][]byte
+		var groupMods map[int]bool
+		login, groupMods, records, err = s.grantStageItemsLocked(login, group, now)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+		for m := range groupMods {
+			instMods[m] = true
+		}
+		if i == 0 {
+			firstRecords = records
+		} else {
+			dropRecords = records
+		}
 	}
 	// 发奖后的快照重新拆块（背包模块已变）。
 	if top, blocks, err = splitBlk2(login); err != nil {
@@ -477,13 +498,13 @@ func (s *Server) commitStageClearLocked(stageID string, reqID string, rng func()
 	}
 	s.saveProgressLocked()
 
-	// 响应 delta：首通组 + 固定掉落组 + 星标组 + 背包模块 + 战役模块 + 修订号。
+	// 响应 delta：首通组 + 固定掉落组（均含实例类记录）+ 星标组 + 背包模块 + 战役模块 + 修订号。
 	delta := []byte(nil)
-	if shown := stackableRewards(firstItems); len(shown) > 0 {
-		delta = pbwire.AppendBytes(delta, 1, stageRewardGroup(shown, "first_time"))
+	if len(firstRecords) > 0 {
+		delta = pbwire.AppendBytes(delta, 1, rewardRecordGroup(firstRecords, "first_time"))
 	}
-	if shown := stackableRewards(dropItems); len(shown) > 0 {
-		delta = pbwire.AppendBytes(delta, 1, stageRewardGroup(shown, ""))
+	if len(dropRecords) > 0 {
+		delta = pbwire.AppendBytes(delta, 1, rewardRecordGroup(dropRecords, ""))
 	}
 	if !story {
 		stars := []byte(nil)
@@ -522,18 +543,69 @@ func appendInstanceModules(delta []byte, blocks []pbwire.Field, instMods map[int
 	return delta
 }
 
-// rollStageDrops 按掉落概率表掷点（每条独立判定）。
+// rollStageDrops 按掉落概率表掷点（每条独立判定）。离线服对装备类实例保底：
+// 本次掷点没有任何 Equipment 条目命中时，按表内 Equipment 条目的概率加权补抽
+// 1 条（概率全 0 时均匀取首条），保证装备关卡每次结算/扫荡都有装备掉落。
 func rollStageDrops(rw *stageReward, rng func() float64) []stageRewardItem {
 	var out []stageRewardItem
+	equipped := false
 	for _, d := range rw.Drops {
 		if d.Item.Count == 0 {
 			continue
 		}
 		if d.Prob >= 1 || rng() < float64(d.Prob) {
 			out = append(out, d.Item)
+			if d.Item.Kind == "Equipment" {
+				equipped = true
+			}
+		}
+	}
+	if !equipped {
+		if d, ok := pickEquipmentDrop(rw, rng); ok {
+			out = append(out, d.Item)
 		}
 	}
 	return out
+}
+
+// pickEquipmentDrop 在掉落表里挑一条 Equipment 掉落作为保底：按 Prob 加权抽取，
+// 概率全为 0/负时均匀抽取。
+func pickEquipmentDrop(rw *stageReward, rng func() float64) (stageDrop, bool) {
+	var cands []stageDrop
+	var total float64
+	for _, d := range rw.Drops {
+		if d.Item.Count == 0 || d.Item.Kind != "Equipment" {
+			continue
+		}
+		cands = append(cands, d)
+		if d.Prob > 0 {
+			total += float64(d.Prob)
+		}
+	}
+	if len(cands) == 0 {
+		return stageDrop{}, false
+	}
+	if total <= 0 {
+		idx := int(rng() * float64(len(cands)))
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(cands) {
+			idx = len(cands) - 1
+		}
+		return cands[idx], true
+	}
+	roll := rng() * total
+	for _, d := range cands {
+		if d.Prob <= 0 {
+			continue
+		}
+		roll -= float64(d.Prob)
+		if roll < 0 {
+			return d, true
+		}
+	}
+	return cands[len(cands)-1], true
 }
 
 // stageRewardGroup 生成一个 #1 组：{ #4: { #1: rec×N, #2?: label } }。
@@ -578,7 +650,7 @@ func (s *Server) commitStageSkipLocked(stageID string, times int, rng func() flo
 	for i := 0; i < times; i++ {
 		drops = append(drops, rollStageDrops(rw, rng)...)
 	}
-	login, instMods, _, err := s.grantStageItemsLocked(s.loginBody, drops, uint64(time.Now().Unix()))
+	login, instMods, records, err := s.grantStageItemsLocked(s.loginBody, drops, uint64(time.Now().Unix()))
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
@@ -615,8 +687,8 @@ func (s *Server) commitStageSkipLocked(stageID string, times int, rng func() flo
 		return nil, http.StatusInternalServerError, err
 	}
 	delta := []byte(nil)
-	if shown := stackableRewards(drops); len(shown) > 0 {
-		delta = pbwire.AppendBytes(delta, 1, stageRewardGroup(shown, ""))
+	if len(records) > 0 {
+		delta = pbwire.AppendBytes(delta, 1, rewardRecordGroup(records, ""))
 	}
 	delta = pbwire.AppendBytes(delta, 2, blocks[invIdx].Data)
 	if profIdx, _, _, perr := loginModule(blocks, 2); perr == nil && profIdx >= 0 {

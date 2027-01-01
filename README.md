@@ -14,8 +14,8 @@ Rise of Eros（慾神幻想）的免费开源社区离线项目。用原版客�
 
 **仅支持 Windows x64 PC。完整整合包约 34 GB。不是手机版，不是手机版——手机屏幕太小，操作不方便，所以没做。**
 
-- [GitHub Releases v0.1.1](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.1)：仅服务端发行记录与源码，不含完整离线缓存和客户端，适合研究与自行准备环境的玩家。
-- [百度网盘（提取码 udv2）](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2)：`RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip` 是**全量离线补丁**（约 4 GB，内置 `offline_cache` 与 `RiseOfEros_Server\data\offline_cdn`）；已有 0.1.0 完整整合包的玩家解压后覆盖合并到整合包根目录即可；新玩家请先下载同目录的本体整合包 `RiseOfEros_Offline_0.1.0_windows-x64_full.zip`（已含原版客户端），再覆盖本补丁。
+- [GitHub Releases v0.1.2](https://github.com/712123846456zcj/REros_Offline/releases/tag/v0.1.2)：仅服务端发行记录与源码，不含完整离线缓存和客户端，适合研究与自行准备环境的玩家。
+- [百度网盘（提取码 udv2）](https://pan.baidu.com/s/1tHfaLnnSWPFKojnQumHinQ?pwd=udv2)：`RiseOfEros_Offline_0.1.2_full-patch_windows-x64.zip` 是**全量离线补丁**（约 4 GB，内置 `offline_cache` 与 `RiseOfEros_Server\data\offline_cdn`）；已有 0.1.0 完整整合包的玩家解压后覆盖合并到整合包根目录即可；新玩家请先下载同目录的本体整合包 `RiseOfEros_Offline_0.1.0_windows-x64_full.zip`（已含原版客户端），再覆盖本补丁。
 
 全量离线补丁安装：先关闭游戏和启动器，把补丁压缩包里的所有文件夹/文件解压到整合包根目录并覆盖同名文件。补丁已内置 `offline_cache`；首次点击「进入游戏」时，启动器会自动把约 4.3 GB 的 `offline_cache` 复制到 `%USERPROFILE%\AppData\LocalLow\Pinkcore\Rise of Eros`，复制完成后再启动客户端；之后断网也能进入游戏。请保留整合包根目录下的 `offline_cache`，清理缓存后还会再次用到。
 
@@ -41,7 +41,7 @@ go build -trimpath -o bin/riseofeseros.exe ./cmd/riseofeseros
 
 遇到问题请在 [Issues](https://github.com/712123846456zcj/REros_Offline/issues) 反馈，并附上以下信息：
 
-1. **版本**：发行包文件名（如 `RiseOfEros_Offline_0.1.1_full-patch_windows-x64.zip`）以及是否已覆盖全量离线补丁。
+1. **版本**：发行包文件名（如 `RiseOfEros_Offline_0.1.2_full-patch_windows-x64.zip`）以及是否已覆盖全量离线补丁。
 2. **问题**：出现在哪个页面/哪个操作、复现步骤、截图。
 3. **日志**（尽量两个都带上）：
 

@@ -97,6 +97,8 @@ func (a *App) Run(ctx context.Context) error {
 			_ = gameLn.Close()
 			return lerr
 		} else {
+			// 活动到期时间自动顺延（客户端静态表 SETTINGS_DATASET 的副本与 anvil 缓存）。
+			off.RollOfflineSettingsTimes(time.Now())
 			if ierr := off.LoadItemTable(filepath.Join(a.cfg.DataDir, "tables", "items.csv")); ierr != nil {
 				a.log.Warn("gm item table not loaded", "err", ierr)
 			} else {

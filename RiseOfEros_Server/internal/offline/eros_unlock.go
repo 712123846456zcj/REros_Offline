@@ -438,7 +438,7 @@ func (s *Server) handleErosUnlock(w http.ResponseWriter, r *http.Request, path s
 		writeErr(w, err)
 		return
 	}
-	filmRule, exists := s.eros.films[filmID]
+	filmRule, exists := s.erosFilmRuleFor(filmID)
 	if !exists || filmRule.characterID != characterID {
 		writeErr(w, errors.New("Eros film does not belong to the requested character"))
 		return
@@ -581,12 +581,28 @@ func (s *Server) handleErosUnlock(w http.ResponseWriter, r *http.Request, path s
 	writeProto(w, delta)
 }
 
+// erosFilmRuleFor resolves a film rule by its exact table id or by the
+// "_lite" alias the client uses when it switches scenes directly inside the
+// Eros room (e.g. suit_Kart_posture_2_lite → suit_Kart_posture_2). The static
+// tables only carry the base ids, so both lookup sites share this helper.
+func (s *Server) erosFilmRuleFor(filmID string) (erosFilmRule, bool) {
+	if rule, exists := s.eros.films[filmID]; exists {
+		return rule, true
+	}
+	base, trimmed := strings.CutSuffix(filmID, "_lite")
+	if !trimmed || base == "" {
+		return erosFilmRule{}, false
+	}
+	rule, exists := s.eros.films[base]
+	return rule, exists
+}
+
 func (s *Server) erosPlayDelta(path string) ([]byte, error) {
 	characterID, filmID, ok := erosPathIDs(path, "play")
 	if !ok {
 		return nil, errors.New("invalid Eros play path")
 	}
-	if _, exists := s.eros.films[filmID]; !exists || s.eros.films[filmID].characterID != characterID {
+	if filmRule, exists := s.erosFilmRuleFor(filmID); !exists || filmRule.characterID != characterID {
 		return nil, errors.New("Eros film does not belong to the requested character")
 	}
 	s.mu.Lock()

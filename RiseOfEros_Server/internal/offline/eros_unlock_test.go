@@ -98,7 +98,11 @@ func newErosTestServer(t *testing.T, login []byte) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Server{loginBody: login, stateDir: t.TempDir(), log: slog.New(slog.NewTextHandler(io.Discard, nil)), eros: rules}
+	rewinds, err := loadEventRewindRules()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Server{loginBody: login, stateDir: t.TempDir(), log: slog.New(slog.NewTextHandler(io.Discard, nil)), eros: rules, eventRewinds: rewinds}
 }
 
 func erosGiftRequest(payments ...erosPayment) []byte {
@@ -427,6 +431,40 @@ func TestErosPlayDoesNotReplayStaleModules(t *testing.T) {
 	modules := decodedDeltaModules(t, response.Body.Bytes())
 	if len(modules) < 2 || len(modules[22]) == 0 {
 		t.Fatalf("Eros play omitted official scene modules: %v", modules)
+	}
+}
+
+// 蜜室场景内直接切换时客户端把姿势胶片 id 加上 "_lite" 后缀
+// （suit_Kart_posture_2_lite），服务端需按基础 id 解析归属与规则。
+func TestErosPlayAcceptsLiteFilmAlias(t *testing.T) {
+	login := erosTestLogin("suit_Kart_3", "character_Kart", map[string]uint64{"gold": 9000}, erosTestFilm("suit_Kart_posture_2", 100, true))
+	s := newErosTestServer(t, login)
+	var err error
+	s.erosPlayBody, err = loadErosPlayTemplate(filepath.Join(t.TempDir(), "missing.proto"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule, exists := s.erosFilmRuleFor("suit_Kart_posture_2_lite")
+	if !exists || rule.filmID != "suit_Kart_posture_2" || rule.characterID != "character_Kart" {
+		t.Fatalf("lite alias resolved to %+v exists=%v", rule, exists)
+	}
+	if _, exists := s.erosFilmRuleFor("suit_Kart_posture_2_lite_extra"); exists {
+		t.Fatal("non-lite suffix must not resolve")
+	}
+	response := erosTestRequest(t, s, "play", "character_Kart", "suit_Kart_posture_2_lite", nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("lite play status=%d body=%s", response.Code, response.Body.String())
+	}
+	if !bytes.Equal(login, s.loginBody) {
+		t.Fatal("Eros play changed saved state")
+	}
+	wrong := erosTestRequest(t, s, "play", "character_Luf", "suit_Kart_posture_2_lite", nil)
+	if wrong.Code == http.StatusOK {
+		t.Fatalf("foreign character accepted lite film: %s", wrong.Body.String())
+	}
+	unknown := erosTestRequest(t, s, "play", "character_Kart", "suit_Kart_unknown_lite", nil)
+	if unknown.Code == http.StatusOK {
+		t.Fatalf("unknown lite film accepted: %s", unknown.Body.String())
 	}
 }
 
